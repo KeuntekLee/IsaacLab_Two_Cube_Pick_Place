@@ -1,0 +1,931 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers.
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Paired single SO101 red/green two-cube choice inference with a CoRL-style motor-space SmolVLA checkpoint.
+
+The policy observes the single SO101 joint state, gripper camera, top camera, and task string.
+It observes and outputs 6D CoRL-style motor-space values in Isaac joint order:
+Rotation, Pitch, Elbow, Wrist_Pitch, Wrist_Roll, Jaw.
+
+The IsaacLab environment still runs in its native joint convention, so this script converts:
+
+* IsaacLab arm radians + normalized Jaw -> CoRL-style motor-space for policy input.
+* CoRL-style motor-space policy output -> IsaacLab arm radians + normalized Jaw for env.step().
+
+Unlike the plain inference script, this file evaluates each sampled layout twice:
+once with the red-cube prompt and once with the green-cube prompt. This is the
+paired prompt-swap evaluation needed to measure same-scene task following.
+"""
+
+import argparse
+import os
+import signal
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+from isaaclab.app import AppLauncher
+
+
+_DIAG_RECEIVED_SIGNALS: list[str] = []
+
+
+def _diag_signal_handler(signum, frame):
+    signame = signal.Signals(signum).name
+    msg = f"[DIAG] received signal {signame}({signum})"
+    _DIAG_RECEIVED_SIGNALS.append(msg)
+    print(msg, flush=True)
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+
+for _diag_sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    try:
+        signal.signal(_diag_sig, _diag_signal_handler)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+DEFAULT_CHECKPOINT = (
+    "/home/keuntek/Research/robotics/outputs/"
+    "so101_two_cube_green_red_recovery_paired_10hz/checkpoints/040000/pretrained_model"
+    #"so101_two_cube_green_red_10hz/checkpoints/040000/pretrained_model"
+)
+
+parser = argparse.ArgumentParser(
+    description="Run paired SmolVLA inference for single SO101 two-cube choice pick-and-place."
+)
+parser.add_argument("--disable_fabric", action="store_true", default=False, help="Disable fabric USD I/O.")
+parser.add_argument("--num_envs", type=int, default=None, help="Number of environments. Only 1 is supported.")
+parser.add_argument(
+    "--num_episodes",
+    type=int,
+    default=10,
+    help="Number of attempted inference episodes. 0 = infinite.",
+)
+parser.add_argument("--checkpoint", type=str, default=DEFAULT_CHECKPOINT, help="LeRobot pretrained_model directory.")
+parser.add_argument(
+    "--policy-device",
+    type=str,
+    default="auto",
+    help="Torch device for SmolVLA inference: auto, cpu, cuda.",
+)
+parser.add_argument(
+    "--allow-hf-download",
+    action="store_true",
+    default=False,
+    help="Allow HuggingFace network downloads for the base SmolVLA VLM/tokenizer. By default local cache is required.",
+)
+parser.add_argument("--policy-fps", type=int, default=10, help="Policy action rate used by the dataset.")
+parser.add_argument(
+    "--n-action-steps",
+    type=int,
+    default=50,
+    help="How many predicted SmolVLA chunk actions to consume before querying the model again.",
+)
+parser.add_argument("--max_episode_steps", type=int, default=2500, help="Maximum control steps per episode.")
+parser.add_argument(
+    "--success-threshold",
+    type=float,
+    default=0.05,
+    help="Target cube-bin XY success threshold in meters.",
+)
+parser.add_argument(
+    "--success-hold-steps",
+    type=int,
+    default=60,
+    help=(
+        "End an episode after target success is held for this many control steps. "
+        "0 disables early success termination."
+    ),
+)
+parser.add_argument(
+    "--wrong-cube-motion-threshold",
+    type=float,
+    default=0.06,
+    help="Diagnostic threshold for non-target cube XY motion in meters.",
+)
+parser.add_argument(
+    "--task-sampling",
+    choices=("alternate", "random", "red", "green"),
+    default="alternate",
+    help=(
+        "'alternate' and 'random' run paired red/green prompt-swap evaluation per layout. "
+        "'red' and 'green' run only that target color."
+    ),
+)
+parser.add_argument(
+    "--target-successes",
+    type=int,
+    default=0,
+    help="Stop after this many successful episodes. 0 uses --num_episodes attempt count.",
+)
+parser.add_argument(
+    "--progress-log-interval",
+    type=int,
+    default=120,
+    help="Control-step interval for inference progress logs. 0 disables periodic logs.",
+)
+parser.add_argument("--debug-actions", action="store_true", default=False, help="Print first policy actions.")
+AppLauncher.add_app_launcher_args(parser)
+args_cli = parser.parse_args()
+
+if not args_cli.allow_hf_download:
+    # HuggingFace/Transformers read these flags during import in some versions. Set them before LeRobot imports.
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+app_launcher = AppLauncher(args_cli)
+simulation_app = app_launcher.app
+
+import numpy as np
+import torch
+import isaaclab.utils.math as math_utils
+from isaacsim.core.utils.rotations import euler_angles_to_quat
+
+import isaaclab.sim as sim_utils
+import isaaclab_tasks  # noqa: F401
+from isaaclab.envs import ManagerBasedEnv
+from isaaclab.sensors import TiledCameraCfg
+from isaaclab.sim import PreviewSurfaceCfg
+
+try:
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.factory import make_pre_post_processors
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+    from lerobot.utils.control_utils import predict_action
+
+    LEROBOT_AVAILABLE = True
+except ImportError as exc:
+    PreTrainedConfig = None
+    SmolVLAPolicy = None
+    make_pre_post_processors = None
+    predict_action = None
+    LEROBOT_AVAILABLE = False
+    print(f"[ERROR] LeRobot policy dependencies are not available: {exc}")
+
+from bimanual_config.so101_two_cube_choice_env_cfg import SO101TwoCubeChoiceEnvCfg
+
+
+CAMERA_HEIGHT = 480
+CAMERA_WIDTH = 640
+EXPECTED_CONTROL_HZ = 120
+ARM_JOINT_NAMES = ["Rotation", "Pitch", "Elbow", "Wrist_Pitch", "Wrist_Roll"]
+ISAAC_SO101_JOINT_NAMES = [*ARM_JOINT_NAMES, "Jaw"]
+JOINT_LIMIT_SATURATION_TOL = 1.0e-3
+
+# Recovered from CoRL2026-CSI/Isaaclab-so101_11task_baseCaP_3300epi_10fps by fitting:
+#     motor = scale * radian_urdf0 + bias
+# The gripper in our IsaacLab env is normalized as 0.0 closed, 1.0 open; the converted dataset maps it to 0..30.
+CORL_RAD_TO_MOTOR_SCALE = np.asarray(
+    [62.38264564, 55.26906717, 58.96867011, 56.29521991, 31.83876176],
+    dtype=np.float32,
+)
+CORL_RAD_TO_MOTOR_BIAS = np.asarray(
+    [-2.583732054, 0.3815176007, 10.26684756, 4.663212439, 0.02442002364],
+    dtype=np.float32,
+)
+CORL_GRIPPER_MOTOR_OPEN = 30.0
+
+TOP_CAMERA_POS = (0.50, 0.00, 0.72)
+TOP_CAMERA_FOCAL_LENGTH = 20.0
+TOP_CAMERA_ROT_EULER_DEG = (28.0, 0.0, 90.0)
+FIXED_BIN_XY = (0.28, 0.02)
+FIXED_BIN_Z = 0.0
+CUBE_Z = 0.015
+LAYOUT_GRID_XS = (0.17, 0.1975, 0.225, 0.2525, 0.28)
+LAYOUT_GRID_YS = (-0.13, -0.08, -0.03, 0.02, 0.07)
+LAYOUT_GRID_POINTS = tuple((x, y) for x in LAYOUT_GRID_XS for y in LAYOUT_GRID_YS)
+CUBE_ALLOWED_GRID_INDICES = tuple(
+    idx for idx, (x, y) in enumerate(LAYOUT_GRID_POINTS) if not (x >= 0.2525 and y <= -0.13)
+)
+RANDOM_XY_JITTER = 0.012
+RANDOM_YAW_JITTER = 0.0
+REACH_DISTANCE = (0.16, 0.37)
+MIN_CUBE_CUBE_DISTANCE = 0.09
+MIN_CUBE_BIN_DISTANCE = 0.10
+MAX_LAYOUT_SAMPLE_TRIES = 1000
+
+
+def get_ordered_joint_ids(robot, joint_names: Sequence[str] = ISAAC_SO101_JOINT_NAMES) -> list[int]:
+    missing = [joint_name for joint_name in joint_names if joint_name not in robot.joint_names]
+    if missing:
+        raise ValueError(f"Robot missing joints: {missing}")
+    return [robot.joint_names.index(joint_name) for joint_name in joint_names]
+
+
+def clamp_joint_targets(
+    robot, joint_ids: Sequence[int], joint_targets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    limits = robot.data.soft_joint_pos_limits[:, joint_ids, :]
+    clamped = torch.maximum(torch.minimum(joint_targets, limits[..., 1]), limits[..., 0])
+    saturated = torch.any(torch.abs(joint_targets - clamped) > JOINT_LIMIT_SATURATION_TOL, dim=-1)
+    return clamped, saturated
+
+
+def isaac_joint_to_corl_motor(joint_values: np.ndarray) -> np.ndarray:
+    """Convert IsaacLab arm radians + normalized Jaw to CoRL-style motor-space values."""
+    values = np.asarray(joint_values, dtype=np.float32)
+    if values.shape[-1] != len(ISAAC_SO101_JOINT_NAMES):
+        raise ValueError(f"Expected SO101 joint shape (..., 6), got {values.shape}")
+    motor = values.copy()
+    motor[..., :5] = values[..., :5] * CORL_RAD_TO_MOTOR_SCALE + CORL_RAD_TO_MOTOR_BIAS
+    motor[..., 5] = np.clip(values[..., 5], 0.0, 1.0) * CORL_GRIPPER_MOTOR_OPEN
+    return motor.astype(np.float32, copy=False)
+
+
+def corl_motor_to_isaac_joint(action_motor: torch.Tensor) -> torch.Tensor:
+    """Convert CoRL-style motor-space actions to IsaacLab arm radians + normalized Jaw."""
+    if action_motor.shape[-1] != len(ISAAC_SO101_JOINT_NAMES):
+        raise ValueError(f"Expected SO101 action shape (..., 6), got {tuple(action_motor.shape)}")
+    scale = torch.as_tensor(CORL_RAD_TO_MOTOR_SCALE, dtype=action_motor.dtype, device=action_motor.device)
+    bias = torch.as_tensor(CORL_RAD_TO_MOTOR_BIAS, dtype=action_motor.dtype, device=action_motor.device)
+    joint_target = action_motor.clone()
+    joint_target[..., :5] = (action_motor[..., :5] - bias) / scale
+    joint_target[..., 5] = torch.clamp(action_motor[..., 5] / CORL_GRIPPER_MOTOR_OPEN, 0.0, 1.0)
+    return joint_target
+
+
+def get_root_pos_w(asset) -> torch.Tensor:
+    if hasattr(asset, "data") and hasattr(asset.data, "root_pos_w"):
+        return asset.data.root_pos_w[:, :3].clone()
+    pos, _ = asset.get_world_poses()
+    return pos[:, :3].clone()
+
+
+def _sample_allowed_grid_id(allowed_grid_indices: Sequence[int], device: str) -> int:
+    allowed = torch.tensor(allowed_grid_indices, dtype=torch.long, device=device)
+    selected = torch.randint(0, allowed.shape[0], (), device=device)
+    return int(allowed[selected].item())
+
+
+def _jittered_grid_xy(grid_id: int, jitter: float, device: str) -> torch.Tensor:
+    xy = torch.tensor(LAYOUT_GRID_POINTS[grid_id], dtype=torch.float32, device=device)
+    if jitter <= 0.0:
+        return xy
+    return xy + math_utils.sample_uniform(-jitter, jitter, (2,), device=device)
+
+
+def _sample_yaw(jitter: float, device: str) -> torch.Tensor:
+    if jitter <= 0.0:
+        return torch.zeros((), dtype=torch.float32, device=device)
+    return math_utils.sample_uniform(-jitter, jitter, (1,), device=device)[0]
+
+
+def _format_xy(xy: torch.Tensor) -> str:
+    return f"({xy[0].item():.3f},{xy[1].item():.3f})"
+
+
+def _write_dynamic_root_pose(asset, positions: torch.Tensor, orientations: torch.Tensor, env_ids: torch.Tensor) -> None:
+    asset.write_root_pose_to_sim(torch.cat([positions, orientations], dim=-1), env_ids=env_ids)
+    zero_velocity = torch.zeros((len(env_ids), 6), dtype=positions.dtype, device=positions.device)
+    asset.write_root_velocity_to_sim(zero_velocity, env_ids=env_ids)
+
+
+def _write_kinematic_root_pose(asset, positions: torch.Tensor, orientations: torch.Tensor, env_ids: torch.Tensor) -> None:
+    asset.write_root_pose_to_sim(torch.cat([positions, orientations], dim=-1), env_ids=env_ids)
+
+
+def sample_training_layout(env: ManagerBasedEnv) -> dict:
+    device = env.device
+    robot = env.scene["robot"]
+    env_id = torch.tensor(0, dtype=torch.long, device=device)
+    origin_xy = env.scene.env_origins[env_id, :2]
+    robot_xy = robot.data.root_pos_w[env_id, :2]
+    reach_min, reach_max = REACH_DISTANCE
+    bin_xy = torch.tensor(FIXED_BIN_XY, dtype=torch.float32, device=device)
+    bin_w = bin_xy + origin_xy
+
+    for sample_try in range(1, MAX_LAYOUT_SAMPLE_TRIES + 1):
+        red_grid = _sample_allowed_grid_id(CUBE_ALLOWED_GRID_INDICES, device)
+        green_grid = _sample_allowed_grid_id(CUBE_ALLOWED_GRID_INDICES, device)
+        red_xy = _jittered_grid_xy(red_grid, RANDOM_XY_JITTER, device)
+        green_xy = _jittered_grid_xy(green_grid, RANDOM_XY_JITTER, device)
+        red_w = red_xy + origin_xy
+        green_w = green_xy + origin_xy
+        red_green_dist = torch.linalg.norm(red_w - green_w)
+        red_bin_dist = torch.linalg.norm(red_w - bin_w)
+        green_bin_dist = torch.linalg.norm(green_w - bin_w)
+        reaches = torch.stack(
+            [
+                torch.linalg.norm(red_w - robot_xy),
+                torch.linalg.norm(green_w - robot_xy),
+                torch.linalg.norm(bin_w - robot_xy),
+            ]
+        )
+        valid = (
+            bool((red_green_dist >= MIN_CUBE_CUBE_DISTANCE).item())
+            and bool((red_bin_dist >= MIN_CUBE_BIN_DISTANCE).item())
+            and bool((green_bin_dist >= MIN_CUBE_BIN_DISTANCE).item())
+            and bool(torch.all((reaches >= reach_min) & (reaches <= reach_max)).item())
+        )
+        if valid:
+            return {
+                "red_grid": red_grid,
+                "green_grid": green_grid,
+                "red_xy": red_xy,
+                "green_xy": green_xy,
+                "bin_xy": bin_xy,
+                "red_yaw": _sample_yaw(RANDOM_YAW_JITTER, device),
+                "green_yaw": _sample_yaw(RANDOM_YAW_JITTER, device),
+                "bin_yaw": torch.zeros((), dtype=torch.float32, device=device),
+                "sample_try": sample_try,
+                "red_green_dist": float(red_green_dist.item()),
+                "red_bin_dist": float(red_bin_dist.item()),
+                "green_bin_dist": float(green_bin_dist.item()),
+            }
+    raise RuntimeError("Failed to sample an inference layout matching the training layout constraints.")
+
+
+def apply_training_layout(env: ManagerBasedEnv, red_cube, green_cube, box, layout: dict) -> None:
+    env_ids = torch.arange(env.num_envs, dtype=torch.long, device=env.device)
+    origin = env.scene.env_origins[env_ids]
+    red_pos = torch.zeros((env.num_envs, 3), dtype=torch.float32, device=env.device)
+    green_pos = torch.zeros_like(red_pos)
+    bin_pos = torch.zeros_like(red_pos)
+    red_pos[:, :2] = layout["red_xy"]
+    green_pos[:, :2] = layout["green_xy"]
+    bin_pos[:, :2] = layout["bin_xy"]
+    red_pos[:, 2] = CUBE_Z
+    green_pos[:, 2] = CUBE_Z
+    bin_pos[:, 2] = FIXED_BIN_Z
+    red_pos += origin
+    green_pos += origin
+    bin_pos += origin
+    zeros = torch.zeros((env.num_envs,), dtype=torch.float32, device=env.device)
+    red_quat = math_utils.quat_from_euler_xyz(zeros, zeros, zeros + layout["red_yaw"])
+    green_quat = math_utils.quat_from_euler_xyz(zeros, zeros, zeros + layout["green_yaw"])
+    bin_quat = math_utils.quat_from_euler_xyz(zeros, zeros, zeros + layout["bin_yaw"])
+    _write_dynamic_root_pose(red_cube, red_pos, red_quat, env_ids)
+    _write_dynamic_root_pose(green_cube, green_pos, green_quat, env_ids)
+    _write_kinematic_root_pose(box, bin_pos, bin_quat, env_ids)
+    print(
+        "[Layout] applied "
+        f"red_grid={layout['red_grid']} red={_format_xy(red_pos[0, :2])} "
+        f"green_grid={layout['green_grid']} green={_format_xy(green_pos[0, :2])} "
+        f"bin=fixed{_format_xy(bin_pos[0, :2])} "
+        f"red_green={layout['red_green_dist']:.3f} "
+        f"red_bin={layout['red_bin_dist']:.3f} green_bin={layout['green_bin_dist']:.3f} "
+        f"tries={layout['sample_try']}",
+        flush=True,
+    )
+
+
+def compute_xy_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.linalg.norm(a[:, :2] - b[:, :2], dim=-1)
+
+
+def compute_point_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.linalg.norm(a[:, :3] - b[:, :3], dim=-1)
+
+
+def format_xyz(pos_w: torch.Tensor) -> str:
+    values = pos_w[0].detach().cpu().tolist()
+    return f"({values[0]:.3f},{values[1]:.3f},{values[2]:.3f})"
+
+
+def camera_rgb_to_uint8(camera_data: torch.Tensor, env_idx: int = 0) -> np.ndarray:
+    rgb_frame = camera_data[env_idx].detach().cpu().numpy().copy()
+    if rgb_frame.shape[-1] > 3:
+        rgb_frame = rgb_frame[..., :3]
+    if rgb_frame.dtype != np.uint8:
+        if rgb_frame.max() > 1.0:
+            rgb_frame = rgb_frame / 255.0
+        rgb_frame = np.clip(rgb_frame * 255.0, 0, 255).astype(np.uint8)
+    return np.ascontiguousarray(rgb_frame).copy()
+
+
+def get_record_interval(control_dt: float, policy_fps: int) -> tuple[int, float]:
+    control_hz = 1.0 / control_dt
+    record_interval = int(round(control_hz / policy_fps))
+    if record_interval <= 0:
+        raise ValueError(f"Invalid policy interval {record_interval} from control_hz={control_hz:.3f}")
+    if abs(control_hz - record_interval * policy_fps) > 1e-3:
+        raise ValueError(f"Control rate {control_hz:.3f} Hz is not an integer multiple of policy_fps={policy_fps}.")
+    if abs(control_hz - EXPECTED_CONTROL_HZ) > 1e-3:
+        print(f"[Timing] WARNING: expected control_hz={EXPECTED_CONTROL_HZ}, got {control_hz:.3f}")
+    return record_interval, control_hz
+
+
+def add_top_camera_to_scene_cfg(scene_cfg) -> None:
+    scene_cfg.camera_top = TiledCameraCfg(
+        prim_path="{ENV_REGEX_NS}/CameraTop",
+        update_period=0.0,
+        height=CAMERA_HEIGHT,
+        width=CAMERA_WIDTH,
+        data_types=["rgb"],
+        spawn=sim_utils.PinholeCameraCfg(
+            projection_type="pinhole",
+            f_stop=1000.0,
+            focal_length=TOP_CAMERA_FOCAL_LENGTH,
+            focus_distance=TOP_CAMERA_POS[2],
+        ),
+        offset=TiledCameraCfg.OffsetCfg(
+            pos=TOP_CAMERA_POS,
+            rot=euler_angles_to_quat(np.array(TOP_CAMERA_ROT_EULER_DEG), degrees=True),
+            convention="opengl",
+        ),
+    )
+
+
+def choose_pair_order(layout_index: int) -> list[str]:
+    if args_cli.task_sampling == "random":
+        return ["red", "green"] if int(torch.randint(0, 2, ()).item()) == 0 else ["green", "red"]
+    if args_cli.task_sampling == "red":
+        return ["red"]
+    if args_cli.task_sampling == "green":
+        return ["green"]
+    return ["red", "green"] if layout_index % 2 == 0 else ["green", "red"]
+
+
+def task_string_for_color(color: str) -> str:
+    return f"Pick the {color} cube and place it in the bin."
+
+
+def build_policy_observation(
+    robot,
+    ordered_joint_ids: Sequence[int],
+    gripper_cam_data: torch.Tensor,
+    top_cam_data: torch.Tensor,
+    env_idx: int = 0,
+) -> dict[str, np.ndarray]:
+    state_isaac = robot.data.joint_pos[env_idx, ordered_joint_ids].detach().cpu().numpy().astype(np.float32, copy=True)
+    state = isaac_joint_to_corl_motor(state_isaac)
+    return {
+        "observation.state": state,
+        "observation.images.gripper": camera_rgb_to_uint8(gripper_cam_data, env_idx),
+        "observation.images.top": camera_rgb_to_uint8(top_cam_data, env_idx),
+    }
+
+
+def load_smolvla_policy(checkpoint_path: str, policy_device: str, n_action_steps: int):
+    if not LEROBOT_AVAILABLE:
+        raise RuntimeError("LeRobot is required for SmolVLA inference.")
+    if not args_cli.allow_hf_download:
+        # SmolVLA loads its base VLM/tokenizer by model id inside LeRobot. Offline mode avoids long network retries
+        # when the checkpoint was trained locally and the base model is already in the HuggingFace cache.
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    checkpoint = Path(checkpoint_path)
+    if not checkpoint.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {checkpoint}")
+
+    config = PreTrainedConfig.from_pretrained(checkpoint)
+    if getattr(config, "type", None) != "smolvla":
+        raise ValueError(f"Expected SmolVLA checkpoint, got type={getattr(config, 'type', None)!r}")
+    if n_action_steps <= 0 or n_action_steps > config.chunk_size:
+        raise ValueError(f"--n-action-steps must be in [1, {config.chunk_size}], got {n_action_steps}")
+
+    config.device = policy_device
+    config.n_action_steps = n_action_steps
+    policy = SmolVLAPolicy.from_pretrained(checkpoint, config=config)
+    preprocessor, postprocessor = make_pre_post_processors(
+        config,
+        pretrained_path=str(checkpoint),
+        preprocessor_overrides={"device_processor": {"device": policy_device}},
+        postprocessor_overrides={"device_processor": {"device": "cpu"}},
+    )
+    policy.reset()
+    preprocessor.reset()
+    postprocessor.reset()
+    return policy, preprocessor, postprocessor, torch.device(policy_device)
+
+
+def resolve_policy_device(policy_device: str) -> str:
+    if policy_device != "auto":
+        return policy_device
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def main():
+    print("[DIAG] main() entered", flush=True)
+    if args_cli.success_hold_steps < 0:
+        raise ValueError("--success-hold-steps must be non-negative.")
+    if args_cli.target_successes < 0:
+        raise ValueError("--target-successes must be non-negative.")
+    if args_cli.wrong_cube_motion_threshold < 0.0:
+        raise ValueError("--wrong-cube-motion-threshold must be non-negative.")
+    paired_eval_mode = args_cli.task_sampling in ("alternate", "random")
+    if paired_eval_mode and args_cli.target_successes > 0:
+        raise ValueError("Paired inference keeps red/green layout pairs intact; use --num_episodes instead.")
+    if paired_eval_mode and args_cli.num_episodes > 0 and args_cli.num_episodes % 2 != 0:
+        raise ValueError("Paired inference requires an even --num_episodes value.")
+
+    env_cfg = SO101TwoCubeChoiceEnvCfg()
+    env_cfg.sim.device = args_cli.device
+    env_cfg.sim.use_fabric = not args_cli.disable_fabric
+    env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else 1
+    if env_cfg.scene.num_envs != 1:
+        raise RuntimeError("SmolVLA inference script currently supports exactly one Isaac Lab environment.")
+    env_cfg.num_rerenders_on_reset = max(env_cfg.num_rerenders_on_reset, 20)
+    # The environment asset is still named blue_cube, but the 10 Hz dataset was recorded with this cube colored green.
+    env_cfg.scene.blue_cube.spawn.visual_material = PreviewSurfaceCfg(diffuse_color=(0.02, 0.65, 0.08))
+    add_top_camera_to_scene_cfg(env_cfg.scene)
+
+    control_dt = env_cfg.sim.dt * env_cfg.decimation
+    policy_interval, control_hz = get_record_interval(control_dt, args_cli.policy_fps)
+
+    resolved_policy_device = resolve_policy_device(args_cli.policy_device)
+    print("[DIAG] loading SmolVLA policy", flush=True)
+    policy, preprocessor, postprocessor, policy_device = load_smolvla_policy(
+        args_cli.checkpoint, resolved_policy_device, args_cli.n_action_steps
+    )
+    print("[DIAG] SmolVLA policy loaded", flush=True)
+
+    print("[DIAG] creating ManagerBasedEnv", flush=True)
+    env = ManagerBasedEnv(cfg=env_cfg)
+    print("[DIAG] ManagerBasedEnv created", flush=True)
+    env.reset()
+    print("[DIAG] env.reset() completed", flush=True)
+
+    robot = env.scene["robot"]
+    red_cube = env.scene["red_cube"]
+    green_cube = env.scene["blue_cube"]
+    box = env.scene["box"]
+    current_layout = sample_training_layout(env)
+    apply_training_layout(env, red_cube, green_cube, box, current_layout)
+    gripper_cam = env.scene["camera_ego"]
+    top_camera = env.scene["camera_top"]
+    ee_idx = robot.body_names.index("gripper")
+    ordered_jids = get_ordered_joint_ids(robot)
+
+    actions = torch.zeros((env.num_envs, env.action_manager.total_action_dim), dtype=torch.float32, device=env.device)
+    current_joint_target = robot.data.joint_pos[:, ordered_jids].clone()
+    actions[:] = current_joint_target
+
+    print(f"\n{'=' * 60}", flush=True)
+    print("Paired SO101 Red/Green Two-Cube Choice SmolVLA CoRL-Motor Inference")
+    print(f"{'=' * 60}")
+    print(f"Checkpoint: {args_cli.checkpoint}")
+    print(f"Policy device: {resolved_policy_device} (requested={args_cli.policy_device})")
+    print(f"Control rate: {control_hz:.1f} Hz")
+    print(f"Policy rate: {args_cli.policy_fps} Hz (interval={policy_interval} control steps)")
+    print(f"n_action_steps: {args_cli.n_action_steps}")
+    print(f"Max episode steps: {args_cli.max_episode_steps}")
+    print(f"Success threshold: {args_cli.success_threshold:.3f} m")
+    print(f"Success hold steps: {args_cli.success_hold_steps}")
+    print(f"Task sampling: {args_cli.task_sampling}")
+    if paired_eval_mode:
+        print("Pairing: each sampled layout runs once with red prompt and once with green prompt")
+    else:
+        print(f"Single-color evaluation: each sampled layout runs only the {args_cli.task_sampling} prompt")
+    print(f"Fixed bin XY: ({FIXED_BIN_XY[0]:.3f},{FIXED_BIN_XY[1]:.3f}) m")
+    print(
+        f"Layout constraints: xy_jitter={RANDOM_XY_JITTER:.3f} yaw_jitter={RANDOM_YAW_JITTER:.3f} "
+        f"min_red_green={MIN_CUBE_CUBE_DISTANCE:.3f} min_cube_bin={MIN_CUBE_BIN_DISTANCE:.3f}"
+    )
+    print(f"Action space: {env.action_manager.total_action_dim}D")
+    print(f"Joint order: {ISAAC_SO101_JOINT_NAMES}")
+    print("Policy convention: CoRL-style motor-space; env convention: IsaacLab radians + normalized Jaw")
+    print(f"{'=' * 60}\n", flush=True)
+
+    saved_successes = 0
+    attempted_episodes = 0
+    completed_pairs = 0
+    paired_successes = 0
+    layout_index = 0
+    pair_order = choose_pair_order(layout_index)
+    pair_slot = 0
+    pair_episode_results: list[dict] = []
+    episode_step = 0
+    total_control_step = 0
+    policy_query_count = 0
+    saturation_count = 0
+    success_hold_count = 0
+    last_action_wall_time = 0.0
+    loop_exit_reason = "not_entered"
+    target_color = pair_order[pair_slot]
+    task_instruction = task_string_for_color(target_color)
+    wrong_initial_pos_w = get_root_pos_w(green_cube if target_color == "red" else red_cube)
+    target_initial_z = get_root_pos_w(red_cube if target_color == "red" else green_cube)[:, 2].clone()
+    max_target_z = target_initial_z.clone()
+    min_target_bin_xy = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+    min_wrong_bin_xy = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+    min_ee_target = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+    milestone_flags = {
+        "ee_near_target": False,
+        "jaw_opened": False,
+        "jaw_closing": False,
+        "target_lifted": False,
+        "target_near_bin": False,
+        "success_zone": False,
+        "wrong_cube_moved": False,
+        "wrong_cube_near_bin": False,
+    }
+    print(
+        f"[Task] {task_instruction} "
+        f"(layout={layout_index} pair_slot={pair_slot + 1}/{len(pair_order)} pair_order={'/'.join(pair_order)})",
+        flush=True,
+    )
+
+    def current_target_cube():
+        return red_cube if target_color == "red" else green_cube
+
+    def current_wrong_cube():
+        return green_cube if target_color == "red" else red_cube
+
+    def reset_episode_state() -> None:
+        nonlocal episode_step, policy_query_count, saturation_count, success_hold_count
+        nonlocal current_joint_target, actions, target_color, task_instruction, wrong_initial_pos_w, current_layout
+        nonlocal target_initial_z, max_target_z, min_target_bin_xy, min_wrong_bin_xy, min_ee_target, milestone_flags
+        nonlocal layout_index, pair_order, pair_slot, pair_episode_results
+        env.reset()
+        if pair_slot >= len(pair_order):
+            layout_index += 1
+            pair_order = choose_pair_order(layout_index)
+            pair_slot = 0
+            pair_episode_results = []
+            current_layout = sample_training_layout(env)
+        apply_training_layout(env, red_cube, green_cube, box, current_layout)
+        policy.reset()
+        preprocessor.reset()
+        postprocessor.reset()
+        current_joint_target = robot.data.joint_pos[:, ordered_jids].clone()
+        actions[:] = current_joint_target
+        episode_step = 0
+        policy_query_count = 0
+        saturation_count = 0
+        success_hold_count = 0
+        target_color = pair_order[pair_slot]
+        task_instruction = task_string_for_color(target_color)
+        wrong_initial_pos_w = get_root_pos_w(current_wrong_cube())
+        target_initial_z = get_root_pos_w(current_target_cube())[:, 2].clone()
+        max_target_z = target_initial_z.clone()
+        min_target_bin_xy = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+        min_wrong_bin_xy = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+        min_ee_target = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+        milestone_flags = {key: False for key in milestone_flags}
+        print(
+            f"[Task] {task_instruction} "
+            f"(layout={layout_index} pair_slot={pair_slot + 1}/{len(pair_order)} pair_order={'/'.join(pair_order)})",
+            flush=True,
+        )
+
+    def collect_episode_metrics() -> dict[str, torch.Tensor]:
+        target_pos_w = get_root_pos_w(current_target_cube())
+        wrong_pos_w = get_root_pos_w(current_wrong_cube())
+        box_pos_w = get_root_pos_w(box)
+        ee_pos_w = robot.data.body_pos_w[:, ee_idx, :].clone()
+        target_bin_xy = compute_xy_distance(target_pos_w, box_pos_w)
+        wrong_bin_xy = compute_xy_distance(wrong_pos_w, box_pos_w)
+        wrong_motion_xy = compute_xy_distance(wrong_pos_w, wrong_initial_pos_w)
+        ee_target_dist = compute_point_distance(ee_pos_w, target_pos_w)
+        return {
+            "target_pos_w": target_pos_w,
+            "wrong_pos_w": wrong_pos_w,
+            "box_pos_w": box_pos_w,
+            "ee_pos_w": ee_pos_w,
+            "target_bin_xy": target_bin_xy,
+            "wrong_bin_xy": wrong_bin_xy,
+            "wrong_motion_xy": wrong_motion_xy,
+            "ee_target_dist": ee_target_dist,
+        }
+
+    def update_episode_metrics(metrics: dict[str, torch.Tensor]) -> None:
+        nonlocal max_target_z, min_target_bin_xy, min_wrong_bin_xy, min_ee_target
+        max_target_z = torch.maximum(max_target_z, metrics["target_pos_w"][:, 2])
+        min_target_bin_xy = torch.minimum(min_target_bin_xy, metrics["target_bin_xy"])
+        min_wrong_bin_xy = torch.minimum(min_wrong_bin_xy, metrics["wrong_bin_xy"])
+        min_ee_target = torch.minimum(min_ee_target, metrics["ee_target_dist"])
+
+    def print_progress(metrics: dict[str, torch.Tensor], sat_this_step: bool = False) -> None:
+        jaw = robot.data.joint_pos[:, ordered_jids[-1]][0].item()
+        target_jaw = current_joint_target[:, -1][0].item()
+        target_lift = metrics["target_pos_w"][0, 2].item() - target_initial_z[0].item()
+        print(
+            f"[Progress] step={episode_step:04d} t={episode_step / control_hz:05.2f}s "
+            f"task={target_color} query={policy_query_count:03d} inf_ms={last_action_wall_time * 1000.0:05.1f} "
+            f"target={format_xyz(metrics['target_pos_w'])} dz={target_lift:+.3f} "
+            f"wrong={format_xyz(metrics['wrong_pos_w'])} "
+            f"bin={format_xyz(metrics['box_pos_w'])} "
+            f"target_bin_xy={metrics['target_bin_xy'][0].item():.3f} "
+            f"wrong_bin_xy={metrics['wrong_bin_xy'][0].item():.3f} "
+            f"wrong_motion={metrics['wrong_motion_xy'][0].item():.3f} "
+            f"ee_target={metrics['ee_target_dist'][0].item():.3f} "
+            f"jaw={jaw:.3f}->{target_jaw:.3f} "
+            f"success_hold={success_hold_count}/{args_cli.success_hold_steps} "
+            f"sat_total={saturation_count} sat_now={sat_this_step}",
+            flush=True,
+        )
+
+    def finish_episode(success: bool, reason: str, metrics: dict[str, torch.Tensor]) -> None:
+        nonlocal attempted_episodes, saved_successes, completed_pairs, paired_successes, pair_slot, pair_episode_results
+        episode_number = attempted_episodes + 1
+        attempted_episodes += 1
+        saved_successes += int(success)
+        wrong_success_like = metrics["wrong_bin_xy"] < args_cli.success_threshold
+        pair_episode_results.append(
+            {
+                "layout": layout_index,
+                "task": target_color,
+                "success": success,
+                "reason": reason,
+                "target_bin_xy": metrics["target_bin_xy"][0].item(),
+                "wrong_bin_xy": metrics["wrong_bin_xy"][0].item(),
+                "wrong_motion": metrics["wrong_motion_xy"][0].item(),
+                "wrong_success_like": bool(wrong_success_like[0].item()),
+                "steps": episode_step,
+            }
+        )
+        print(
+            f"[Episode {episode_number}] "
+            f"layout={layout_index} pair_slot={pair_slot + 1}/{len(pair_order)} "
+            f"success={success} reason={reason} task={target_color} "
+            f"target_bin_xy={metrics['target_bin_xy'][0].item():.4f} "
+            f"wrong_bin_xy={metrics['wrong_bin_xy'][0].item():.4f} "
+            f"wrong_success_like={bool(wrong_success_like[0].item())} "
+            f"wrong_motion={metrics['wrong_motion_xy'][0].item():.4f} "
+            f"min_target_bin_xy={min_target_bin_xy[0].item():.4f} "
+            f"min_wrong_bin_xy={min_wrong_bin_xy[0].item():.4f} "
+            f"max_target_z={max_target_z[0].item():.4f} "
+            f"min_ee_target={min_ee_target[0].item():.4f} "
+            f"policy_queries={policy_query_count} saturations={saturation_count} "
+            f"steps={episode_step}",
+            flush=True,
+        )
+        pair_slot += 1
+        if pair_slot >= len(pair_order):
+            completed_pairs += 1
+            pair_success = all(bool(result["success"]) for result in pair_episode_results)
+            paired_successes += int(pair_success)
+            result_text = ", ".join(
+                (
+                    f"{result['task']}:success={result['success']},"
+                    f"target={result['target_bin_xy']:.4f},wrong={result['wrong_bin_xy']:.4f},"
+                    f"wrong_like={result['wrong_success_like']}"
+                )
+                for result in pair_episode_results
+            )
+            result_label = "Pair" if len(pair_order) == 2 else "Layout"
+            success_label = "pair_success" if len(pair_order) == 2 else "layout_success"
+            print(
+                f"[{result_label} {completed_pairs}] layout={layout_index} {success_label}={pair_success} "
+                f"order={'/'.join(pair_order)} results=[{result_text}]",
+                flush=True,
+            )
+
+    def maybe_print_milestones(metrics: dict[str, torch.Tensor]) -> None:
+        nonlocal milestone_flags
+        target_lift = metrics["target_pos_w"][0, 2].item() - target_initial_z[0].item()
+        jaw = robot.data.joint_pos[:, ordered_jids[-1]][0].item()
+        if jaw > 0.75:
+            milestone_flags["jaw_opened"] = True
+        checks = [
+            ("ee_near_target", metrics["ee_target_dist"][0].item() < 0.055, "EE is near target cube"),
+            (
+                "jaw_closing",
+                milestone_flags["jaw_opened"] and jaw < 0.45,
+                "Jaw is closing/closed after opening",
+            ),
+            ("target_lifted", target_lift > 0.035, "Target cube is lifted"),
+            ("target_near_bin", metrics["target_bin_xy"][0].item() < 0.100, "Target cube is near bin"),
+            (
+                "success_zone",
+                metrics["target_bin_xy"][0].item() < args_cli.success_threshold,
+                "Target cube is in success zone",
+            ),
+            (
+                "wrong_cube_moved",
+                metrics["wrong_motion_xy"][0].item() > args_cli.wrong_cube_motion_threshold,
+                "Wrong cube moved beyond diagnostic threshold",
+            ),
+            (
+                "wrong_cube_near_bin",
+                metrics["wrong_bin_xy"][0].item() < args_cli.success_threshold,
+                "Wrong cube is in success zone",
+            ),
+        ]
+        for key, passed, message in checks:
+            if passed and not milestone_flags[key]:
+                milestone_flags[key] = True
+                print(
+                    f"[Milestone] step={episode_step:04d} t={episode_step / control_hz:05.2f}s "
+                    f"task={target_color} {message}: "
+                    f"target_bin_xy={metrics['target_bin_xy'][0].item():.3f} "
+                    f"wrong_bin_xy={metrics['wrong_bin_xy'][0].item():.3f} "
+                    f"wrong_motion={metrics['wrong_motion_xy'][0].item():.3f} "
+                    f"ee_target={metrics['ee_target_dist'][0].item():.3f} jaw={jaw:.3f}",
+                    flush=True,
+                )
+
+    try:
+        print("[DIAG] entering inference loop", flush=True)
+        while True:
+            if not simulation_app.is_running():
+                loop_exit_reason = "simulation_app_not_running"
+                print("[DIAG] main loop exit: simulation_app.is_running() returned False", flush=True)
+                break
+            if args_cli.target_successes > 0 and saved_successes >= args_cli.target_successes:
+                loop_exit_reason = "target_successes_reached"
+                print(f"\n[Done] Saved {saved_successes} successful episodes. attempts={attempted_episodes}")
+                break
+            if args_cli.num_episodes > 0 and attempted_episodes >= args_cli.num_episodes:
+                loop_exit_reason = "target_reached"
+                print(
+                    f"\n[Done] Completed {attempted_episodes} episodes. "
+                    f"successes={saved_successes} pairs={completed_pairs} pair_successes={paired_successes}"
+                )
+                break
+
+            with torch.inference_mode():
+                if episode_step >= args_cli.max_episode_steps:
+                    metrics = collect_episode_metrics()
+                    update_episode_metrics(metrics)
+                    success = bool((metrics["target_bin_xy"] < args_cli.success_threshold)[0].item())
+                    finish_episode(success, "max_steps", metrics)
+                    if args_cli.num_episodes > 0 and attempted_episodes >= args_cli.num_episodes:
+                        continue
+                    reset_episode_state()
+                    continue
+
+                if episode_step % policy_interval == 0:
+                    env.sim.render()
+                    observation = build_policy_observation(
+                        robot,
+                        ordered_jids,
+                        gripper_cam.data.output["rgb"],
+                        top_camera.data.output["rgb"],
+                    )
+                    action_start_time = time.perf_counter()
+                    action_cpu = predict_action(
+                        observation=observation,
+                        policy=policy,
+                        device=policy_device,
+                        preprocessor=preprocessor,
+                        postprocessor=postprocessor,
+                        use_amp=policy.config.use_amp,
+                        task=task_instruction,
+                        robot_type="so101",
+                    )
+                    last_action_wall_time = time.perf_counter() - action_start_time
+                    policy_query_count += 1
+
+                    action_motor = torch.as_tensor(action_cpu, dtype=torch.float32, device=env.device).reshape(1, -1)
+                    if action_motor.shape[-1] != env.action_manager.total_action_dim:
+                        raise RuntimeError(
+                            f"Policy action shape {tuple(action_motor.shape)} does not match env action dim "
+                            f"{env.action_manager.total_action_dim}."
+                        )
+                    action = corl_motor_to_isaac_joint(action_motor)
+                    current_joint_target, saturated = clamp_joint_targets(robot, ordered_jids, action)
+                    sat_this_step = bool(saturated[0].item())
+                    saturation_count += int(saturated[0].item())
+                    actions[:] = current_joint_target
+
+                    if args_cli.debug_actions and policy_query_count <= 5:
+                        print(
+                            f"[Policy] ep_step={episode_step} query={policy_query_count} "
+                            f"inference_ms={last_action_wall_time * 1000.0:.2f} "
+                            f"action_motor={[round(x, 4) for x in action_motor[0].detach().cpu().tolist()]} "
+                            f"action_isaac={[round(x, 4) for x in actions[0].detach().cpu().tolist()]}",
+                            flush=True,
+                        )
+                else:
+                    sat_this_step = False
+
+                metrics = collect_episode_metrics()
+                update_episode_metrics(metrics)
+                maybe_print_milestones(metrics)
+                current_success = bool((metrics["target_bin_xy"] < args_cli.success_threshold)[0].item())
+                if current_success:
+                    success_hold_count += 1
+                else:
+                    success_hold_count = 0
+                if args_cli.progress_log_interval > 0 and episode_step % args_cli.progress_log_interval == 0:
+                    print_progress(metrics, sat_this_step=sat_this_step)
+
+                if args_cli.success_hold_steps > 0 and success_hold_count >= args_cli.success_hold_steps:
+                    finish_episode(True, f"success_hold:{success_hold_count}", metrics)
+                    if args_cli.num_episodes > 0 and attempted_episodes >= args_cli.num_episodes:
+                        continue
+                    reset_episode_state()
+                    continue
+
+                _, _ = env.step(actions)
+                total_control_step += 1
+                episode_step += 1
+
+    except KeyboardInterrupt:
+        loop_exit_reason = "keyboard_interrupt"
+        print("\n[INFO] Interrupted by user.", flush=True)
+    finally:
+        print(
+            f"[Summary] exit={loop_exit_reason} attempts={attempted_episodes} "
+            f"successes={saved_successes} pairs={completed_pairs} pair_successes={paired_successes} "
+            f"total_control_steps={total_control_step} "
+            f"signals={_DIAG_RECEIVED_SIGNALS}",
+            flush=True,
+        )
+        env.close()
+        simulation_app.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as exc:
+        print(f"[FATAL] {type(exc).__name__}: {exc}", flush=True)
+        raise
