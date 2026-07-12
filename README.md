@@ -125,6 +125,52 @@ python scripts/isaaclab_ompl_bridge.py \
 
 This script saves motor-space LeRobot episodes. It samples a fresh layout and records a paired red/green supervision pair only after both colors succeed on the same layout.
 
+### Paired Counterfactual Collection
+
+The main data-generation feature is paired counterfactual supervision. For each accepted scene layout, the collector records two successful episodes:
+
+```text
+same robot + same red cube pose + same green cube pose + same bin pose
+  + prompt: "place the red block ..."
+  -> red trajectory
+
+same robot + same red cube pose + same green cube pose + same bin pose
+  + prompt: "place the green block ..."
+  -> green trajectory
+```
+
+Only the language instruction changes. The visual observation is intentionally held fixed across the pair. This makes the target color a causal input to the policy instead of an incidental correlate of the sampled layout.
+
+Why this is used:
+
+- It prevents layout shortcuts. In an unpaired random dataset, red episodes and green episodes can accidentally occupy different position distributions, letting the policy infer the target from pose priors instead of reading the prompt.
+- It creates a direct contrastive signal for instruction following. The same image must map to different action chunks depending on the prompt.
+- It keeps the distractor object present in both demonstrations. The policy cannot solve the dataset by learning a single-cube pick behavior.
+- It keeps class balance exact at the layout level. Each saved layout contributes one red episode and one green episode.
+- It avoids storing half-pairs. If red succeeds but green fails on a layout, the buffered red episode is discarded so the dataset does not accumulate asymmetric supervision.
+
+This is not meant to duplicate the same trajectory many times. The script saves one red/green pair per accepted layout, then samples a new layout. The pair is a counterfactual task contrast, not a repetition multiplier.
+
+The implementation details are:
+
+- `PairedRandomEpisodeScheduler` samples one valid red/green/bin layout and chooses the red/green order.
+- `--task-sampling alternate` alternates which color is attempted first by layout id. `--task-sampling random` randomizes the order per layout.
+- `--min-cube-cube-distance` and `--min-cube-bin-distance` keep the two cubes and bin separated enough for reliable grasping and visual disambiguation.
+- The bin pose is fixed to match the training/evaluation distribution.
+- DiffIK reachability precheck rejects layouts that are unlikely to be reachable before spending collection time on them.
+- Successful episodes are first buffered in memory. They are written to LeRobot only when both `red` and `green` exist for the same layout.
+- `--max-failed-attempts-per-layout-task` resamples a layout if one color repeatedly fails, preventing one bad layout from blocking long collection runs.
+
+Related work and motivation:
+
+- [Language Conditioned Imitation Learning over Unstructured Data](https://arxiv.org/abs/2005.07648) shows why robot policies should be trained on trajectories paired with language so that free-form commands can select different skills from visual observations.
+- [Language-Conditioned Imitation Learning for Robot Manipulation Tasks](https://arxiv.org/abs/2010.12083) frames language as a way to reduce ambiguity in manipulation demonstrations, such as specifying which object property or target object matters.
+- [Robotic Skill Acquisition via Instruction Augmentation with Vision-Language Models](https://arxiv.org/abs/2211.11736) motivates stronger language coverage for robot demonstration datasets and highlights that language labels are part of the supervision, not just metadata.
+- [RT-1: Robotics Transformer for Real-World Control at Scale](https://arxiv.org/abs/2212.06817) emphasizes that language-conditioned robot policies benefit from diverse task-agnostic data with consistent task annotations.
+- [Grounding Language Plans in Demonstrations Through Counterfactual Perturbations](https://arxiv.org/abs/2403.17124) is not the same algorithm as this collector, but it motivates the same principle: counterfactual perturbations can make the connection between language, state, and physically valid behavior more explicit.
+
+In this project, the paired layout is the smallest practical counterfactual unit: the scene stays fixed, the instruction changes, and the demonstrated target trajectory changes accordingly.
+
 The generated state/action order is:
 
 ```text
