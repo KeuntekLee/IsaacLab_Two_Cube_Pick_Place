@@ -10,6 +10,14 @@ frozen GR00T action chunks only during the grasp. In the paired evaluation it ra
 
 ## Results at a Glance
 
+![GR00T-N1.5 alone vs. GR00T-N1.5 with the residual grasp policy on the same layout and prompt](docs/residual_rl_comparison.gif)
+
+Same layout and prompt. Left: GR00T-N1.5 alone closes the jaw above the cube and lifts an empty gripper. Right: the
+residual policy acts during the orange-labeled window, the grasp holds, and GR00T completes the placement. More
+episodes, including both prompts on one layout: [docs/residual_rl_comparison.mp4](docs/residual_rl_comparison.mp4)
+(4 episodes, 56 s). The clips are episodes where the two runs differ; in that 24-episode recording GR00T alone
+succeeded 9 times and with the residual 18 times.
+
 ![Paired GR00T evaluation with and without the residual grasp policy](docs/residual_rl_results.png)
 
 | Same 40 layouts x {red, green} prompt | GR00T only | + scripted -1 cm | + PPO residual | + PPO residual, hand-off penalty |
@@ -49,6 +57,8 @@ scripts/residual_rl/check_env.py
 scripts/residual_rl/export_and_eval.py
 scripts/residual_rl/analyze_policy.py
 scripts/residual_rl/deploy_eval.sh
+scripts/residual_rl/record_comparison.sh
+scripts/tools/compose_comparison_video.py
 source/isaaclab_tasks/isaaclab_tasks/direct/so101_residual_grasp/
 residual_rl/snapshots/training_seed{101,102,103}.npz
 residual_rl/policy/policy.pt
@@ -56,6 +66,7 @@ residual_rl/policy/model_699.pt
 residual_rl/policy/params/{env,agent}.yaml
 patches/rsl_rl_train_no_random_initial_episode_length.patch
 docs/residual_rl_results.png
+docs/residual_rl_comparison.{gif,mp4}
 ```
 
 The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts are intentionally not included.
@@ -74,7 +85,8 @@ The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts ar
   the env file holds the shared server settings (`GR00T_REPO`, `GR00T_CKPT`, ...).
 - `so101_residual_grasp/`: Isaac Lab DirectRLEnv `Isaac-SO101-ResidualGrasp-Direct-v0` and its rsl_rl PPO config.
 - `scripts/residual_rl/`: snapshot collection, env sanity check, policy export + held-out eval, behavior analysis,
-  and the deployed (GR00T-in-the-loop) evaluation.
+  the deployed (GR00T-in-the-loop) evaluation, and paired video recording.
+- `compose_comparison_video.py`: puts two runs' per-episode videos side by side (MP4, optional GIF).
 - `residual_rl/`: recorded snapshots, the released residual policy, and its training params.
 
 ## Setup
@@ -356,6 +368,9 @@ All options default to the original behavior.
 - Each `[Episode N]` line includes grasp diagnostics at the first jaw close (TCP-cube distance, signed height,
   number of close cycles) that `scripts/tools/analyze_paired_log.py` aggregates.
 - `--snapshot-out`, `--residual-mode {off,zero,scripted,policy}`, `--residual-policy`: see the residual RL section.
+- `--video-dir DIR`, `--video-label TEXT`: save one MP4 per episode from an extra side camera (not part of the policy
+  input) with a wrist-camera inset, the prompt, and a marker while the residual acts. Recording renders every 4
+  control steps, so rollouts are not bit-identical to runs without video.
 
 ### Layout-Mode Evaluation
 
@@ -442,6 +457,11 @@ NUM_EPISODES=80 SEEDS="101 102 103" ./scripts/residual_rl/collect_snapshots.sh
 
 # 5. Deployed evaluation in the GR00T loop (same layouts for every mode).
 POLICY=residual_rl/policy/policy.pt NUM_EPISODES=80 ./scripts/residual_rl/deploy_eval.sh zero scripted policy
+
+# 6. Paired videos (GR00T only vs. + residual, same layouts), then side-by-side clips of chosen episodes.
+NUM_EPISODES=24 ./scripts/residual_rl/record_comparison.sh
+python scripts/tools/compose_comparison_video.py --left residual_rl/videos/gr00t_only \
+  --right residual_rl/videos/residual_rl --episodes 5 6 7 18 --max-seconds 14 --out docs/residual_rl_comparison.mp4
 ```
 
 Notes:
@@ -481,9 +501,9 @@ What the policy changed (no reset noise):
 | TCP height relative to cube center (median) | +4.1 mm | -11.0 mm |
 | TCP-cube XY error on the 58 rescued snapshots (median) | 20.3 mm | 6.5 mm |
 
-In the GR00T loop, see [Results at a Glance](#results-at-a-glance). The scripted
-"close 1 cm lower" rule recovers less than half of the learned policy's gain (+7.5 vs. +18.75 points). The learned residual also corrects XY
-and the jaw timing.
+In the GR00T loop, see [Results at a Glance](#results-at-a-glance). The scripted "close 1 cm lower" rule recovers
+less than half of the learned policy's gain (+7.5 vs. +18.75 points). The learned residual also corrects XY and the
+jaw timing.
 
 **Hand-off shift.** The residual policy almost doubled the number of cubes lifted within the window (33 -> 64 of 80
 episodes), but only 75% of those were then completed by GR00T, versus 91% in `zero` mode. The extra failures

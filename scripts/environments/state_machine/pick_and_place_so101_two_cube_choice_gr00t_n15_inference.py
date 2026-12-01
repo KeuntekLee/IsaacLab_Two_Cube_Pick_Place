@@ -169,6 +169,11 @@ parser.add_argument(
 )
 parser.add_argument("--residual-policy", type=str, default=None, help="TorchScript residual policy (exported .pt).")
 parser.add_argument("--residual-scripted-dz", type=float, default=-0.01, help="Gripper z offset for 'scripted' [m].")
+parser.add_argument(
+    "--video-dir", type=str, default=None, help="Save one MP4 per episode (side view with a wrist-camera inset)."
+)
+parser.add_argument("--video-label", type=str, default="", help="Caption drawn on the recorded video frames.")
+parser.add_argument("--video-fps", type=int, default=30, help="Recorded video frame rate.")
 parser.add_argument("--debug-actions", action="store_true", default=False, help="Print first policy actions.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -565,6 +570,38 @@ def add_top_camera_to_scene_cfg(scene_cfg) -> None:
     )
 
 
+# Side view for --video-dir recordings, in the env frame [m].
+VIDEO_CAMERA_EYE = (0.50, -0.36, 0.30)
+VIDEO_CAMERA_TARGET = (0.15, 0.0, 0.06)
+
+
+def look_at_quat_opengl(eye: Sequence[float], target: Sequence[float]) -> tuple[float, float, float, float]:
+    """(w, x, y, z) of an OpenGL camera (looks along -Z, +Y up) at eye looking at target, world +Z up."""
+    eye_v, target_v = np.asarray(eye, dtype=np.float64), np.asarray(target, dtype=np.float64)
+    z_axis = eye_v - target_v
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.cross([0.0, 0.0, 1.0], z_axis)
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    rot = torch.tensor(np.stack([x_axis, y_axis, z_axis], axis=1), dtype=torch.float32)
+    return tuple(float(v) for v in math_utils.quat_from_matrix(rot))
+
+
+def add_video_camera_to_scene_cfg(scene_cfg) -> None:
+    """Recording-only side camera (not part of the policy observation)."""
+    scene_cfg.camera_video = TiledCameraCfg(
+        prim_path="{ENV_REGEX_NS}/CameraVideo",
+        update_period=0.0,
+        height=CAMERA_HEIGHT,
+        width=CAMERA_WIDTH,
+        data_types=["rgb"],
+        spawn=sim_utils.PinholeCameraCfg(projection_type="pinhole", f_stop=1000.0, focal_length=18.0),
+        offset=TiledCameraCfg.OffsetCfg(
+            pos=VIDEO_CAMERA_EYE, rot=look_at_quat_opengl(VIDEO_CAMERA_EYE, VIDEO_CAMERA_TARGET), convention="opengl"
+        ),
+    )
+
+
 def choose_pair_order(layout_index: int) -> list[str]:
     if args_cli.task_sampling == "random":
         return ["red", "green"] if int(torch.randint(0, 2, ()).item()) == 0 else ["green", "red"]
@@ -649,6 +686,8 @@ def main():
     # The environment asset is still named blue_cube, but the 10 Hz dataset was recorded with this cube colored green.
     env_cfg.scene.blue_cube.spawn.visual_material = PreviewSurfaceCfg(diffuse_color=(0.02, 0.65, 0.08))
     add_top_camera_to_scene_cfg(env_cfg.scene)
+    if args_cli.video_dir is not None:
+        add_video_camera_to_scene_cfg(env_cfg.scene)
 
     control_dt = env_cfg.sim.dt * env_cfg.decimation
     policy_interval, control_hz = get_record_interval(control_dt, args_cli.policy_fps)
@@ -680,6 +719,14 @@ def main():
     apply_training_layout(env, red_cube, green_cube, box, current_layout)
     gripper_cam = env.scene["camera_ego"]
     top_camera = env.scene["camera_top"]
+    video = None
+    if args_cli.video_dir is not None:
+        import cv2
+        import imageio.v2 as imageio
+
+        os.makedirs(args_cli.video_dir, exist_ok=True)
+        video_cam = env.scene["camera_video"]
+        video = {"writer": None, "path": None}
     ee_idx = robot.body_names.index("gripper")
     ordered_jids = get_ordered_joint_ids(robot)
 
@@ -1100,9 +1147,45 @@ def main():
             flush=True,
         )
 
+    def capture_video_frame(rendered: bool) -> None:
+        """Append one frame: side view, wrist-camera inset, caption, and a marker while the residual acts."""
+        if not rendered:
+            env.sim.render()
+        frame = camera_rgb_to_uint8(video_cam.data.output["rgb"], 0)
+        wrist = camera_rgb_to_uint8(gripper_cam.data.output["rgb"], 0)
+        h, w = frame.shape[:2]
+        iw, ih = w // 3, h // 3
+        frame[8 : 8 + ih, w - iw - 8 : w - 8] = cv2.resize(wrist, (iw, ih), interpolation=cv2.INTER_AREA)
+        cv2.rectangle(frame, (w - iw - 9, 7), (w - 8, 8 + ih), (255, 255, 255), 1)
+        lines = [args_cli.video_label, f"\"{task_instruction}\"", f"t = {episode_step / control_hz:4.1f} s"]
+        for i, text in enumerate(line for line in lines if line):
+            y = 28 + 24 * i
+            scale = 0.7 if i == 0 else 0.5
+            cv2.putText(frame, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(frame, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 1, cv2.LINE_AA)
+        if residual is not None and residual["active"]:
+            cv2.rectangle(frame, (8, h - 40), (232, h - 10), (235, 104, 52), -1)
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            cv2.putText(frame, "residual RL active", (16, h - 18), font, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+        if video["writer"] is None:
+            video["path"] = os.path.join(args_cli.video_dir, f"ep{attempted_episodes + 1:03d}.partial.mp4")
+            video["writer"] = imageio.get_writer(video["path"], fps=args_cli.video_fps, codec="libx264", quality=7)
+        video["writer"].append_data(frame)
+
+    def close_video(name: str | None) -> None:
+        if video is None or video["writer"] is None:
+            return
+        video["writer"].close()
+        video["writer"] = None
+        if name is not None:
+            os.replace(video["path"], os.path.join(args_cli.video_dir, name))
+
     def finish_episode(success: bool, reason: str, metrics: dict[str, torch.Tensor]) -> None:
         nonlocal attempted_episodes, saved_successes, completed_pairs, paired_successes, pair_slot, pair_episode_results
         episode_number = attempted_episodes + 1
+        close_video(
+            f"ep{episode_number:03d}_layout{layout_index}_{target_color}_{'success' if success else 'fail'}.mp4"
+        )
         attempted_episodes += 1
         saved_successes += int(success)
         for snap in snapshots:
@@ -1233,6 +1316,7 @@ def main():
                 break
 
             with torch.inference_mode():
+                rendered_now = False
                 if episode_step >= args_cli.max_episode_steps:
                     metrics = collect_episode_metrics()
                     update_episode_metrics(metrics)
@@ -1253,6 +1337,7 @@ def main():
                         current_action_chunk = None  # GR00T replans from the post-window state
                 elif episode_step % policy_interval == 0:
                     env.sim.render()
+                    rendered_now = True
                     if current_action_chunk is None or current_action_chunk_index >= min(
                         args_cli.n_action_steps, current_action_chunk_len
                     ):
@@ -1337,6 +1422,8 @@ def main():
                     reset_episode_state()
                     continue
 
+                if video is not None and episode_step % max(1, round(control_hz / args_cli.video_fps)) == 0:
+                    capture_video_frame(rendered_now)
                 _, _ = env.step(actions)
                 total_control_step += 1
                 episode_step += 1
@@ -1352,6 +1439,7 @@ def main():
             f"signals={_DIAG_RECEIVED_SIGNALS}",
             flush=True,
         )
+        close_video(None)
         save_snapshots()
         if args_cli.snapshot_out is not None:
             print(f"[Snapshot] saved {len(snapshots)} snapshots to {args_cli.snapshot_out}", flush=True)

@@ -34,3 +34,6 @@ kit/
 
 # Released residual grasp policy (TorchScript, ~0.5 MB).
 !residual_rl/policy/*.pt
+# Per-episode recordings (the curated comparison clips live in docs/).
+residual_rl/videos/
+!docs/*.mp4
