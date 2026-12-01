@@ -4,6 +4,31 @@ This repository contains the project-specific files for a single SO101 arm task-
 
 The task places one SO101 arm, a red cube, a green cube, and a fixed bin in the scene. A language-conditioned policy must pick the cube named by the task prompt and place it in the bin. The repository focuses on paired red/green data generation and inference with SmolVLA or GR00T-N1.5.
 
+On top of the fine-tuned GR00T-N1.5 policy, it adds a **residual RL stage**: a small PPO policy that corrects the
+frozen GR00T action chunks only during the grasp. In the paired evaluation it raises task success from 52.5% to
+71.25% and pair success from 25% to 47.5% (see [Residual RL on the Grasp Phase](#residual-rl-on-the-grasp-phase)).
+
+## Results at a Glance
+
+![Paired GR00T evaluation with and without the residual grasp policy](docs/residual_rl_results.png)
+
+| Same 40 layouts x {red, green} prompt | GR00T only | + scripted -1 cm | + PPO residual | + PPO residual, hand-off penalty |
+|---|---|---|---|---|
+| Task success | 52.5% | 60.0% | 67.5% | **71.25%** |
+| Pair success (both colors) | 25.0% | 30.0% | 45.0% | **47.5%** |
+| Grasp failures | 31 | 28 | 8 | 9 |
+| Lifted, then released short of the bin | 2 | 2 | 16 | 10 |
+| Pairs where the prompt changed the chosen cube | 97% | 97% | 100% | 100% |
+
+- GR00T-only failures are mostly grasp precision: the jaw closes too high above the cube center or misses in XY.
+  Color grounding errors appear only when the two cubes are closer than ~6.5 cm.
+- The residual policy learned exactly that correction: on held-out snapshots it closes ~11 mm deeper (median TCP-cube
+  height +4.1 mm -> -11.0 mm) and cuts the XY error of rescued grasps from 20 mm to 6.5 mm.
+- Handing control back to GR00T is the remaining bottleneck: some rescued grasps are released before the bin.
+  Penalizing the arm residual at hand-off reduced these failures from 16 to 10.
+- Each condition is one 80-episode run on one layout seed, so differences of a few points are within run-to-run
+  variation.
+
 This is not a full Isaac Lab fork. Copy or overlay these files into an existing Isaac Lab checkout.
 
 ## Included Files
@@ -16,6 +41,22 @@ scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_green_mo
 scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_smolvla_green_red_10hz_paired_inference.py
 scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py
 scripts/tools/convert_lerobot_v3_to_gr00t_n15.py
+scripts/tools/analyze_paired_log.py
+scripts/tools/run_gr00t_layout_modes.sh
+scripts/tools/gr00t_server_env.sh
+scripts/residual_rl/collect_snapshots.sh
+scripts/residual_rl/check_env.py
+scripts/residual_rl/export_and_eval.py
+scripts/residual_rl/analyze_policy.py
+scripts/residual_rl/deploy_eval.sh
+source/isaaclab_tasks/isaaclab_tasks/direct/so101_residual_grasp/
+residual_rl/snapshots/training_seed{101,102,103}.npz
+residual_rl/policy/policy.pt
+residual_rl/policy/model_699.pt
+residual_rl/policy/params/{env,agent}.yaml
+residual_rl/results/
+patches/rsl_rl_train_no_random_initial_episode_length.patch
+docs/residual_rl_results.png
 ```
 
 The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts are intentionally not included.
@@ -28,6 +69,14 @@ The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts ar
 - `pick_and_place_so101_two_cube_choice_smolvla_green_red_10hz_paired_inference.py`: paired SmolVLA inference/evaluation script.
 - `pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py`: paired GR00T-N1.5 inference/evaluation script using an external ZMQ inference server.
 - `convert_lerobot_v3_to_gr00t_n15.py`: narrow converter from the generated LeRobot v3 dataset layout to the per-episode GR00T-N1.5 dataset layout.
+- `analyze_paired_log.py`: turns a GR00T inference log into a JSON summary: success/pair success, failure categories,
+  prompt sensitivity, milestone timing, and grasp geometry at the first jaw close.
+- `run_gr00t_layout_modes.sh` / `gr00t_server_env.sh`: start one GR00T server and evaluate several layout modes;
+  the env file holds the shared server settings (`GR00T_REPO`, `GR00T_CKPT`, ...).
+- `so101_residual_grasp/`: Isaac Lab DirectRLEnv `Isaac-SO101-ResidualGrasp-Direct-v0` and its rsl_rl PPO config.
+- `scripts/residual_rl/`: snapshot collection, env sanity check, policy export + held-out eval, behavior analysis,
+  and the deployed (GR00T-in-the-loop) evaluation.
+- `residual_rl/`: recorded snapshots, the released residual policy, its training params, and the result JSONs.
 
 ## Setup
 
@@ -37,6 +86,9 @@ Start from a working Isaac Lab installation. From the root of this repository:
 rsync -a assets/ /home/keuntek/IsaacLab/assets/
 rsync -a source/ /home/keuntek/IsaacLab/source/
 rsync -a scripts/ /home/keuntek/IsaacLab/scripts/
+rsync -a residual_rl/ /home/keuntek/IsaacLab/residual_rl/
+# Residual RL training only: adds --no_random_initial_episode_length to the rsl_rl train script.
+(cd /home/keuntek/IsaacLab && git apply /path/to/this/repo/patches/rsl_rl_train_no_random_initial_episode_length.patch)
 ```
 
 If your Isaac Lab checkout is not `/home/keuntek/IsaacLab`, set the SO101 asset root before running scripts:
@@ -293,6 +345,156 @@ LIVESTREAM=1 ./isaaclab.sh -p \
 
 `--n-action-steps` must not exceed the chunk length returned by the GR00T server. With the included `so100_dualcam` data config, the action horizon is 16.
 
+### Evaluation Options
+
+All options default to the original behavior.
+
+- `--layout-mode {training,close,offgrid}`: `training` samples the data-generation grid; `close` places the cubes
+  closer than in training (`--close-min-dist`, default 4.5 cm) to stress color grounding; `offgrid` samples positions
+  between the training grid cells.
+- `--layout-seed N`: fixes the layout sequence, so different policies are compared on identical layouts.
+- `--match-dataset-render`: uses the data-generation render settings (FXAA instead of DLSS).
+- Each `[Episode N]` line includes grasp diagnostics at the first jaw close (TCP-cube distance, signed height,
+  number of close cycles) that `scripts/tools/analyze_paired_log.py` aggregates.
+- `--snapshot-out`, `--residual-mode {off,zero,scripted,policy}`, `--residual-policy`: see the residual RL section.
+
+### Layout-Mode Evaluation
+
+```bash
+export GR00T_REPO=/path/to/Isaac-GR00T GR00T_CKPT=/path/to/gr00t_checkpoint
+export GR00T_PYTHON=/path/to/envs/gr00t/bin/python ISAACSIM_PREFIX=/path/to/envs/isaacsim
+NUM_EPISODES=80 ./scripts/tools/run_gr00t_layout_modes.sh training close offgrid
+```
+
+GR00T-only results (80 episodes each, `residual_rl/results/gr00t_eval/`):
+
+| Layout mode | Task success | Pair success | Pairs where the prompt changed the chosen cube | Main failure |
+|---|---|---|---|---|
+| training | 52.5% | 20.0% | 100% | grasp failed (32/80) |
+| close | 48.75% | 25.0% | 86% (5 pairs ignored the prompt, 4 of them picked green) | grasp failed (33/80) |
+| offgrid | 46.25% | 17.5% | 100% | grasp failed (30/80), no grasp attempt (12/80) |
+
+Grasp precision, not language grounding, is the dominant failure. In the 80-episode training-layout run used as the
+residual baseline, failed grasps close a median 9 mm higher than successful ones, relative to the cube center.
+
+## Residual RL on the Grasp Phase
+
+### Idea
+
+GR00T already chooses the right cube and gets close to it; it mainly fails the last centimeter. Instead of
+retraining the VLA or learning pick-and-place from scratch with staged heuristic rewards, a small PPO policy learns
+a bounded correction on top of the frozen GR00T action chunks, only around the grasp. This is residual policy learning
+([Silver et al. 2018](https://arxiv.org/abs/1812.06298), [Johannink et al. 2019](https://arxiv.org/abs/1812.03201))
+applied to a chunked VLA policy, similar to [ResiP](https://arxiv.org/abs/2407.16677) and
+[Policy Decorator](https://arxiv.org/abs/2412.13630). RL episodes start from states recorded in the real GR00T loop
+([Nair et al. 2018](https://arxiv.org/abs/1709.10089)), so the reward can stay simple.
+
+### Method
+
+- **Trigger.** At a regular GR00T chunk query, the residual window starts when the new chunk contains a jaw close
+  and the TCP is above one of the cubes. Collection and deployment use the same trigger function.
+- **Window.** 3 s. The base action replays the GR00T chunk with the same 10 Hz zero-order hold as deployment. The policy
+  runs at 30 Hz and adds a bounded residual (arm +-0.2 rad, jaw +-1.0). GR00T replans from the resulting state
+  when the window ends.
+- **Observation (39-D).** Joint positions/velocities, current and 0.3 s-ahead base action relative to the joints,
+  grasp cube and other cube relative to the TCP (robot frame), cube lift, last action, window time, time to the
+  chunk's close.
+- **Lift test.** GR00T lifts only in its next chunk, so in the last 0.7 s the env adds an IK offset that raises the
+  gripper by 4 cm. A weak grasp drops the cube here.
+- **Reward.** TCP-cube reach, held-and-lifted, success (held with lift > 2 cm at the end), and small penalties on
+  the residual magnitude, action rate, and disturbing the other cube. Stage 2 adds a hand-off penalty on the arm
+  residual during the lift test.
+- **Snapshots.** 331 pre-grasp states from 240 GR00T episodes (`residual_rl/snapshots/`), recorded from 3 layout
+  seeds. Seeds 101/102 (216) are used for training; seed 103 (115) is held out.
+- **Env fidelity.** With zero residual and no reset noise, the env reproduces 7 of the 8 GR00T successes on a
+  25-snapshot check set (27.5% vs. 32% in the GR00T loop).
+- **Training.** rsl_rl PPO with 2048 envs on one RTX 3090: 400 iterations (about 65 min), then 300 more with the
+  hand-off penalty.
+
+### Reproduce
+
+```bash
+cd /path/to/IsaacLab
+export GR00T_REPO=/path/to/Isaac-GR00T GR00T_CKPT=/path/to/gr00t_checkpoint
+export GR00T_PYTHON=/path/to/envs/gr00t/bin/python ISAACSIM_PREFIX=/path/to/envs/isaacsim
+
+# 1. Record pre-grasp snapshots from GR00T rollouts (already included in residual_rl/snapshots/).
+NUM_EPISODES=80 SEEDS="101 102 103" ./scripts/residual_rl/collect_snapshots.sh
+
+# 2. Optional: zero-residual sanity check of the snapshot env.
+./isaaclab.sh -p scripts/residual_rl/check_env.py --headless --num_envs 115 --episodes 1 --sequential --no_noise \
+  --snapshot_glob residual_rl/snapshots/training_seed103.npz
+
+# 3. Train (stage 1), then fine-tune with the hand-off penalty (stage 2).
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-SO101-ResidualGrasp-Direct-v0 \
+  --headless --num_envs 2048 --no_random_initial_episode_length --max_iterations 400 --run_name stage1 \
+  "env.snapshot_glob='$PWD/residual_rl/snapshots/training_seed10[12].npz'"
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-SO101-ResidualGrasp-Direct-v0 \
+  --headless --num_envs 2048 --no_random_initial_episode_length --max_iterations 300 --run_name stage2_handoff \
+  --resume --load_run <stage1 run dir name> --checkpoint model_400.pt env.w_handoff=2.0 \
+  "env.snapshot_glob='$PWD/residual_rl/snapshots/training_seed10[12].npz'"
+
+# 4. Export to TorchScript and compare with zero residual on the held-out snapshots.
+./isaaclab.sh -p scripts/residual_rl/export_and_eval.py --headless --num_envs 460 --episodes 2 --sequential \
+  --checkpoint logs/rsl_rl/so101_residual_grasp/<stage2 run>/model_699.pt \
+  --snapshot_glob residual_rl/snapshots/training_seed103.npz
+./isaaclab.sh -p scripts/residual_rl/analyze_policy.py --headless --device cpu \
+  --policy logs/rsl_rl/so101_residual_grasp/<stage2 run>/exported/policy.pt
+
+# 5. Deployed evaluation in the GR00T loop (same layouts for every mode).
+POLICY=residual_rl/policy/policy.pt NUM_EPISODES=80 ./scripts/residual_rl/deploy_eval.sh zero scripted policy
+```
+
+Notes:
+
+- The Hydra glob override must be quoted as shown; `[12]` is otherwise parsed as a list.
+- The env enlarges the PhysX GPU collision stack (`2**29`). With the default buffers, 2048 envs drop contacts
+  without a crash, which silently breaks grasp physics.
+- `--no_random_initial_episode_length` is required: the observation contains the window time, so episode clocks
+  must start at zero (`patches/` adds the flag to the rsl_rl train script).
+- `residual_rl/policy/policy.pt` is the released stage-2 policy (TorchScript, includes observation normalization).
+  `model_699.pt` is the matching rsl_rl checkpoint.
+
+### Deployment Modes
+
+`--residual-mode` in the GR00T inference script:
+
+- `off`: original behavior.
+- `zero`: the residual window runs with zero residual. This is the fair baseline because it includes the window's
+  chunk replay and lift test.
+- `scripted`: a fixed rule that lowers the gripper by 1 cm (`--residual-scripted-dz`).
+- `policy`: the learned residual (`--residual-policy path/to/policy.pt`).
+
+### Results
+
+Held-out snapshots (seed 103, 115 snapshots, 2 rollouts each with reset noise; `residual_rl/results/heldout_eval_*.json`):
+
+| | Zero residual | Stage 1 (iter 400) | Stage 2 (iter 699) |
+|---|---|---|---|
+| Grasp-and-lift success | 29% | 69% | **75%** |
+| Snapshots fixed / broken | - | 45 / 0 | 57 / 1 |
+| Mean arm residual at hand-off | 0 | 0.050 rad | 0.041 rad |
+
+What the policy changed (no reset noise, `residual_rl/results/policy_behavior_iter699.json`):
+
+| At the first jaw close | Zero residual | Residual policy |
+|---|---|---|
+| TCP height relative to cube center (median) | +4.1 mm | -11.0 mm |
+| TCP-cube XY error on the 58 rescued snapshots (median) | 20.3 mm | 6.5 mm |
+
+In the GR00T loop (`residual_rl/results/deploy/`), see [Results at a Glance](#results-at-a-glance). The scripted
+"close 1 cm lower" rule recovers less than half of the learned policy's gain (+7.5 vs. +18.75 points). The learned residual also corrects XY
+and the jaw timing.
+
+**Hand-off shift.** The residual policy almost doubled the number of cubes lifted within the window (33 -> 64 of 80
+episodes), but only 75% of those were then completed by GR00T, versus 91% in `zero` mode. The extra failures
+are mostly cubes that GR00T alone would not have grasped. GR00T resumes from a state its own rollouts rarely reach and
+opens the jaw ~6 cm before the bin. Cube location and grasp depth do not separate these failures from successes;
+the arm residual left at the hand-off does matter. Penalizing it raised GR00T's completion rate after hand-off to 85% (55 of 65).
+
+Limitations: simulation only; one 80-episode run per condition on one layout seed; the GR00T checkpoint is not
+included (see Notes).
+
 ## Notes
 
 - Datasets and checkpoints are not included in this repository.
@@ -300,3 +502,7 @@ LIVESTREAM=1 ./isaaclab.sh -p \
 - The green cube is internally still named `blue_cube` in the environment cfg for compatibility with earlier scripts.
 - The scripts use top and wrist/gripper cameras and hide debug markers during dataset recording.
 - GR00T inference requires `pyzmq` in the Isaac Sim Python environment.
+- The GR00T-N1.5 checkpoint used for the evaluation and residual RL results was fine-tuned for 5000 steps with the
+  visual encoder, projector, and diffusion action head trainable and the LLM frozen
+  (`tune_visual/tune_projector/tune_diffusion_model=true`, `tune_llm=false`, `so100_dualcam`, action horizon 16).
+- The residual policy is tied to that GR00T checkpoint: its snapshots and base actions come from that policy.

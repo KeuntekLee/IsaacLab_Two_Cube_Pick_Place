@@ -1,0 +1,171 @@
+{
+  "episodes": 80,
+  "success_rate": 0.4875,
+  "success_rate_within_default_cap_20.8s": 0.4625,
+  "milestone_time_s": {
+    "jaw_closing": {
+      "n": 79,
+      "p25": 5.12,
+      "p50": 6.3,
+      "max": 26.93
+    },
+    "target_lifted": {
+      "n": 40,
+      "p25": 7.32,
+      "p50": 9.83,
+      "max": 24.81
+    },
+    "target_near_bin": {
+      "n": 46,
+      "p25": 8.68,
+      "p50": 11.47,
+      "max": 26.31
+    },
+    "success_zone": {
+      "n": 39,
+      "p25": 9.38,
+      "p50": 12.03,
+      "max": 26.54
+    }
+  },
+  "success_rate_by_task": {
+    "red": 0.475,
+    "green": 0.5
+  },
+  "n_by_task": {
+    "red": 40,
+    "green": 40
+  },
+  "full_pairs": 40,
+  "pair_success_rate": 0.25,
+  "prompt_sensitivity": {
+    "decided_pairs": 36,
+    "chose_different_cube": 31,
+    "rate": 0.8611111111111112,
+    "same_cube_regardless_of_prompt": {
+      "green": 4,
+      "red": 1
+    }
+  },
+  "categories": {
+    "success_clean": 39,
+    "precision:grasp_failed": 33,
+    "grounding:approached_wrong": 4,
+    "place:near_bin_not_success": 2,
+    "reach:no_grasp_attempt": 1,
+    "grounding:wrong_cube_placed": 1
+  },
+  "categories_by_task": {
+    "red": {
+      "precision:grasp_failed": 15,
+      "success_clean": 19,
+      "reach:no_grasp_attempt": 1,
+      "grounding:approached_wrong": 3,
+      "place:near_bin_not_success": 1,
+      "grounding:wrong_cube_placed": 1
+    },
+    "green": {
+      "success_clean": 20,
+      "precision:grasp_failed": 18,
+      "grounding:approached_wrong": 1,
+      "place:near_bin_not_success": 1
+    }
+  },
+  "chosen_cube": {
+    "target": 71,
+    "none": 1,
+    "both": 3,
+    "wrong": 5
+  },
+  "success_by_target_closer_to_base": {
+    "True": {
+      "n": 40,
+      "success_rate": 0.475
+    },
+    "False": {
+      "n": 40,
+      "success_rate": 0.5
+    }
+  },
+  "success_by_target_is_left": {
+    "True": {
+      "n": 40,
+      "success_rate": 0.4
+    },
+    "False": {
+      "n": 40,
+      "success_rate": 0.575
+    }
+  },
+  "milestone_reach_rate": {
+    "ee_near_target": 0.0,
+    "jaw_closing": 0.9875,
+    "target_lifted": 0.5,
+    "target_near_bin": 0.575,
+    "success_zone": 0.4875,
+    "wrong_cube_moved": 0.0125,
+    "wrong_cube_near_bin": 0.0125
+  },
+  "approached_cube_at_first_close": {
+    "target": 71,
+    "None": 1,
+    "wrong": 8
+  },
+  "close_tcp_target_xy": {
+    "success": {
+      "n": 39,
+      "p25": 0.0142,
+      "p50": 0.0211,
+      "p75": 0.0306
+    },
+    "failure": {
+      "n": 40,
+      "p25": 0.0179,
+      "p50": 0.0306,
+      "p75": 0.0386
+    }
+  },
+  "min_tcp_target": {
+    "success": {
+      "n": 39,
+      "p25": 0.0102,
+      "p50": 0.0137,
+      "p75": 0.0173
+    },
+    "failure": {
+      "n": 41,
+      "p25": 0.0111,
+      "p50": 0.0204,
+      "p75": 0.0288
+    }
+  },
+  "close_cycles": {
+    "success": {
+      "1": 29,
+      "2": 8,
+      "3": 2
+    },
+    "failure": {
+      "3": 14,
+      "2": 17,
+      "4": 5,
+      "1": 4,
+      "0": 1
+    }
+  },
+  "success_by_cube_separation": {
+    "0.00-0.06": {
+      "n": 36,
+      "success_rate": 0.5277777777777778,
+      "approached_wrong": 6,
+      "wrong_cube_moved": 1
+    },
+    "0.06-0.09": {
+      "n": 44,
+      "success_rate": 0.45454545454545453,
+      "approached_wrong": 2,
+      "wrong_cube_moved": 0
+    }
+  },
+  "median_saturations": 2
+}

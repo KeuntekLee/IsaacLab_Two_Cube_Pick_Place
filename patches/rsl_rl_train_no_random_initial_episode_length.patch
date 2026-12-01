@@ -1,0 +1,27 @@
+diff --git a/scripts/reinforcement_learning/rsl_rl/train.py b/scripts/reinforcement_learning/rsl_rl/train.py
+index 0a306e18c4..5024f31df4 100644
+--- a/scripts/reinforcement_learning/rsl_rl/train.py
++++ b/scripts/reinforcement_learning/rsl_rl/train.py
+@@ -27,6 +27,10 @@ parser.add_argument(
+ )
+ parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
+ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
++parser.add_argument(
++    "--no_random_initial_episode_length", action="store_true",
++    help="Start all episode clocks at zero, for policies conditioned on elapsed time.",
++)
+ parser.add_argument(
+     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
+ )
+@@ -217,7 +221,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
+     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+ 
+     # run training
+-    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
++    runner.learn(
++        num_learning_iterations=agent_cfg.max_iterations,
++        init_at_random_ep_len=not args_cli.no_random_initial_episode_length,
++    )
+ 
+     print(f"Training time: {round(time.time() - start_time, 2)} seconds")
+ 

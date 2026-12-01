@@ -118,6 +118,57 @@ parser.add_argument(
     default=120,
     help="Control-step interval for inference progress logs. 0 disables periodic logs.",
 )
+parser.add_argument(
+    "--layout-mode",
+    choices=("training", "close", "offgrid"),
+    default="training",
+    help=(
+        "'training' matches the dataset layout sampler. 'close' keeps training grid cells but places the cubes "
+        "closer than the training minimum separation. 'offgrid' samples cube XY outside the jittered training cells."
+    ),
+)
+parser.add_argument(
+    "--close-min-dist",
+    type=float,
+    default=0.045,
+    help="Minimum red/green center distance for --layout-mode close (cube size is 0.03 m).",
+)
+parser.add_argument(
+    "--match-dataset-render",
+    action="store_true",
+    default=False,
+    help="Use the dataset collector render settings (FXAA, no DLSS-G, no DL denoiser) instead of the DLSS default.",
+)
+parser.add_argument(
+    "--layout-seed",
+    type=int,
+    default=None,
+    help="Seed torch RNG before layout sampling so A/B runs see the same layouts. Default keeps it unseeded.",
+)
+parser.add_argument(
+    "--snapshot-out",
+    type=str,
+    default=None,
+    help=(
+        "Save pre-grasp snapshots (sim state + the GR00T action chunk) to this .npz for residual RL. A snapshot is "
+        "taken at a regular chunk query when the jaw is open, the TCP is over a cube, and the new chunk commands a "
+        "jaw close. It re-arms after each jaw close/reopen."
+    ),
+)
+parser.add_argument("--snapshot-trigger-dist", type=float, default=0.10, help="Max TCP height above cube center [m].")
+parser.add_argument("--snapshot-trigger-xy", type=float, default=0.07, help="Max TCP-to-cube XY distance [m].")
+parser.add_argument("--snapshot-max-per-episode", type=int, default=4, help="Maximum snapshots per episode.")
+parser.add_argument(
+    "--residual-mode",
+    choices=("off", "zero", "scripted", "policy"),
+    default="off",
+    help=(
+        "Grasp-window control on top of GR00T, triggered like --snapshot-out. 'zero' runs the window with no residual "
+        "(control), 'scripted' lowers the gripper by --residual-scripted-dz, 'policy' uses --residual-policy."
+    ),
+)
+parser.add_argument("--residual-policy", type=str, default=None, help="TorchScript residual policy (exported .pt).")
+parser.add_argument("--residual-scripted-dz", type=float, default=-0.01, help="Gripper z offset for 'scripted' [m].")
 parser.add_argument("--debug-actions", action="store_true", default=False, help="Print first policy actions.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -187,6 +238,10 @@ REACH_DISTANCE = (0.16, 0.37)
 MIN_CUBE_CUBE_DISTANCE = 0.09
 MIN_CUBE_BIN_DISTANCE = 0.10
 MAX_LAYOUT_SAMPLE_TRIES = 1000
+OFFGRID_X_RANGE = (LAYOUT_GRID_XS[0], LAYOUT_GRID_XS[-1])
+OFFGRID_Y_RANGE = (LAYOUT_GRID_YS[0], LAYOUT_GRID_YS[-1])
+# TCP in the "gripper" body frame; same value as TCP_OFFSET_FROM_GRIPPER in so101_two_cube_choice_rl_env_cfg.py.
+TCP_OFFSET_IN_GRIPPER = (0.0, -0.01, -0.105)
 
 
 def get_ordered_joint_ids(robot, joint_names: Sequence[str] = ISAAC_SO101_JOINT_NAMES) -> list[int]:
@@ -268,7 +323,23 @@ def _write_kinematic_root_pose(asset, positions: torch.Tensor, orientations: tor
     asset.write_root_pose_to_sim(torch.cat([positions, orientations], dim=-1), env_ids=env_ids)
 
 
-def sample_training_layout(env: ManagerBasedEnv) -> dict:
+def _sample_offgrid_xy(device: str) -> torch.Tensor:
+    """Uniform XY in the grid bounding box, rejecting the jittered training cells and the excluded corner."""
+    grid = torch.tensor(LAYOUT_GRID_POINTS, dtype=torch.float32, device=device)
+    lo = torch.tensor((OFFGRID_X_RANGE[0], OFFGRID_Y_RANGE[0]), dtype=torch.float32, device=device)
+    hi = torch.tensor((OFFGRID_X_RANGE[1], OFFGRID_Y_RANGE[1]), dtype=torch.float32, device=device)
+    for _ in range(MAX_LAYOUT_SAMPLE_TRIES):
+        xy = lo + (hi - lo) * torch.rand(2, device=device)
+        in_training_cell = torch.any(torch.all((grid - xy).abs() <= RANDOM_XY_JITTER, dim=-1))
+        in_excluded_corner = (
+            xy[0] >= LAYOUT_GRID_XS[3] - RANDOM_XY_JITTER and xy[1] <= LAYOUT_GRID_YS[0] + RANDOM_XY_JITTER
+        )
+        if not bool(in_training_cell) and not bool(in_excluded_corner):
+            return xy
+    raise RuntimeError("Failed to sample an off-grid cube position.")
+
+
+def sample_training_layout(env: ManagerBasedEnv, layout_mode: str = "training") -> dict:
     device = env.device
     robot = env.scene["robot"]
     env_id = torch.tensor(0, dtype=torch.long, device=device)
@@ -279,10 +350,15 @@ def sample_training_layout(env: ManagerBasedEnv) -> dict:
     bin_w = bin_xy + origin_xy
 
     for sample_try in range(1, MAX_LAYOUT_SAMPLE_TRIES + 1):
-        red_grid = _sample_allowed_grid_id(CUBE_ALLOWED_GRID_INDICES, device)
-        green_grid = _sample_allowed_grid_id(CUBE_ALLOWED_GRID_INDICES, device)
-        red_xy = _jittered_grid_xy(red_grid, RANDOM_XY_JITTER, device)
-        green_xy = _jittered_grid_xy(green_grid, RANDOM_XY_JITTER, device)
+        if layout_mode == "offgrid":
+            red_grid = green_grid = -1
+            red_xy = _sample_offgrid_xy(device)
+            green_xy = _sample_offgrid_xy(device)
+        else:
+            red_grid = _sample_allowed_grid_id(CUBE_ALLOWED_GRID_INDICES, device)
+            green_grid = _sample_allowed_grid_id(CUBE_ALLOWED_GRID_INDICES, device)
+            red_xy = _jittered_grid_xy(red_grid, RANDOM_XY_JITTER, device)
+            green_xy = _jittered_grid_xy(green_grid, RANDOM_XY_JITTER, device)
         red_w = red_xy + origin_xy
         green_w = green_xy + origin_xy
         red_green_dist = torch.linalg.norm(red_w - green_w)
@@ -295,8 +371,12 @@ def sample_training_layout(env: ManagerBasedEnv) -> dict:
                 torch.linalg.norm(bin_w - robot_xy),
             ]
         )
+        if layout_mode == "close":
+            separation_ok = args_cli.close_min_dist <= red_green_dist.item() < MIN_CUBE_CUBE_DISTANCE
+        else:
+            separation_ok = bool((red_green_dist >= MIN_CUBE_CUBE_DISTANCE).item())
         valid = (
-            bool((red_green_dist >= MIN_CUBE_CUBE_DISTANCE).item())
+            separation_ok
             and bool((red_bin_dist >= MIN_CUBE_BIN_DISTANCE).item())
             and bool((green_bin_dist >= MIN_CUBE_BIN_DISTANCE).item())
             and bool(torch.all((reaches >= reach_min) & (reaches <= reach_max)).item())
@@ -348,7 +428,7 @@ def apply_training_layout(env: ManagerBasedEnv, red_cube, green_cube, box, layou
         f"bin=fixed{_format_xy(bin_pos[0, :2])} "
         f"red_green={layout['red_green_dist']:.3f} "
         f"red_bin={layout['red_bin_dist']:.3f} green_bin={layout['green_bin_dist']:.3f} "
-        f"tries={layout['sample_try']}",
+        f"tries={layout['sample_try']} mode={args_cli.layout_mode}",
         flush=True,
     )
 
@@ -557,6 +637,11 @@ def main():
     env_cfg = SO101TwoCubeChoiceEnvCfg()
     env_cfg.sim.device = args_cli.device
     env_cfg.sim.use_fabric = not args_cli.disable_fabric
+    if args_cli.match_dataset_render:
+        # Same as the recovery_paired collector; DLSS/TAA reuse previous frames and change camera images.
+        env_cfg.sim.render.antialiasing_mode = "FXAA"
+        env_cfg.sim.render.enable_dlssg = False
+        env_cfg.sim.render.enable_dl_denoiser = False
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else 1
     if env_cfg.scene.num_envs != 1:
         raise RuntimeError("GR00T inference script currently supports exactly one Isaac Lab environment.")
@@ -589,7 +674,9 @@ def main():
     red_cube = env.scene["red_cube"]
     green_cube = env.scene["blue_cube"]
     box = env.scene["box"]
-    current_layout = sample_training_layout(env)
+    if args_cli.layout_seed is not None:
+        torch.manual_seed(args_cli.layout_seed)
+    current_layout = sample_training_layout(env, args_cli.layout_mode)
     apply_training_layout(env, red_cube, green_cube, box, current_layout)
     gripper_cam = env.scene["camera_ego"]
     top_camera = env.scene["camera_top"]
@@ -618,7 +705,9 @@ def main():
     print(f"Fixed bin XY: ({FIXED_BIN_XY[0]:.3f},{FIXED_BIN_XY[1]:.3f}) m")
     print(
         f"Layout constraints: xy_jitter={RANDOM_XY_JITTER:.3f} yaw_jitter={RANDOM_YAW_JITTER:.3f} "
-        f"min_red_green={MIN_CUBE_CUBE_DISTANCE:.3f} min_cube_bin={MIN_CUBE_BIN_DISTANCE:.3f}"
+        f"min_red_green={MIN_CUBE_CUBE_DISTANCE:.3f} min_cube_bin={MIN_CUBE_BIN_DISTANCE:.3f} "
+        f"layout_mode={args_cli.layout_mode} close_min_dist={args_cli.close_min_dist:.3f} "
+        f"match_dataset_render={args_cli.match_dataset_render}"
     )
     print(f"Action space: {env.action_manager.total_action_dim}D")
     print(f"Joint order: {ISAAC_SO101_JOINT_NAMES}")
@@ -661,11 +750,228 @@ def main():
         "wrong_cube_moved": False,
         "wrong_cube_near_bin": False,
     }
+    tcp_offset_b = torch.tensor(TCP_OFFSET_IN_GRIPPER, dtype=torch.float32, device=env.device).repeat(env.num_envs, 1)
+
+    def new_grasp_diag() -> dict:
+        # Scalars for env 0. "close_*" are TCP distances at the first jaw close after opening.
+        return {
+            "min_tcp_target": float("inf"),
+            "min_tcp_wrong": float("inf"),
+            "max_target_motion": 0.0,
+            "close_tcp_target": float("nan"),
+            "close_tcp_wrong": float("nan"),
+            "close_tcp_target_xy": float("nan"),
+            "close_tcp_wrong_xy": float("nan"),
+            "close_tcp_dz": float("nan"),
+            "close_tcp_x": float("nan"),
+            "close_tcp_y": float("nan"),
+            "dz_per_close": [],
+            "close_cycles": 0,
+            "jaw_armed": False,
+        }
+
+    grasp_diag = new_grasp_diag()
+    snapshots: list[dict] = []
+    # armed: next trigger may fire; close_cycles_at_snapshot: re-arm only after a new jaw close.
+    snapshot_state = {"armed": True, "count": 0, "close_cycles_at_snapshot": -1}
+
+    def save_snapshots() -> None:
+        if args_cli.snapshot_out is None or not snapshots:
+            return
+        keys = snapshots[0].keys()
+        arrays = {key: np.stack([np.asarray(snap[key]) for snap in snapshots]) for key in keys}
+        os.makedirs(os.path.dirname(os.path.abspath(args_cli.snapshot_out)), exist_ok=True)
+        np.savez_compressed(args_cli.snapshot_out, **arrays)
+
+    def local_pose(asset) -> np.ndarray:
+        pos = get_root_pos_w(asset)[0] - env.scene.env_origins[0]
+        quat = asset.data.root_quat_w[0, :4]
+        return torch.cat([pos, quat]).detach().cpu().numpy().astype(np.float32)
+
+    def grasp_trigger_due(metrics: dict[str, torch.Tensor], chunk_isaac: torch.Tensor) -> bool:
+        """Shared by snapshot recording and the residual window, so deployment triggers like the training data."""
+        if args_cli.snapshot_out is None and args_cli.residual_mode == "off":
+            return False
+        if snapshot_state["count"] >= args_cli.snapshot_max_per_episode:
+            return False
+        # Ignore the tilted home pose (its TCP is near the table) and chunks that do not attempt a grasp.
+        if episode_step < control_hz or not bool((chunk_isaac[:, -1] < 0.5).any()):
+            return False
+        jaw = robot.data.joint_pos[0, ordered_jids[-1]].item()
+        if not snapshot_state["armed"]:
+            if grasp_diag["close_cycles"] > snapshot_state["close_cycles_at_snapshot"] and jaw > 0.75:
+                snapshot_state["armed"] = True
+            else:
+                return False
+        if jaw <= 0.75:
+            return False
+        tcp = metrics["tcp_pos_w"][0]
+        for cube_key, xy_key in (("target_pos_w", "tcp_target_xy"), ("wrong_pos_w", "tcp_wrong_xy")):
+            dz = (tcp[2] - metrics[cube_key][0, 2]).item()
+            # Over the cube (not the tilted home pose, whose TCP is also close to the table).
+            if metrics[xy_key][0].item() < args_cli.snapshot_trigger_xy and -0.02 < dz < args_cli.snapshot_trigger_dist:
+                return True
+        return False
+
+    def mark_trigger() -> None:
+        snapshot_state["armed"] = False
+        snapshot_state["count"] += 1
+        snapshot_state["close_cycles_at_snapshot"] = grasp_diag["close_cycles"]
+
+    def record_snapshot(metrics: dict[str, torch.Tensor], chunk_isaac: torch.Tensor) -> None:
+        target_is_red = target_color == "red"
+        nearest_is_target = metrics["tcp_target_dist"][0].item() <= metrics["tcp_wrong_dist"][0].item()
+        snapshots.append(
+            {
+                "episode": attempted_episodes + 1,
+                "layout": layout_index,
+                "step": episode_step,
+                "target_is_red": target_is_red,
+                # Cube nearest to the TCP at trigger time; residual RL grasps this one (no color info).
+                "grasp_is_red": target_is_red == nearest_is_target,
+                "nearest_is_target": nearest_is_target,
+                "close_cycles_before": grasp_diag["close_cycles"],
+                "joint_pos": robot.data.joint_pos[0, ordered_jids].detach().cpu().numpy().astype(np.float32),
+                "joint_vel": robot.data.joint_vel[0, ordered_jids].detach().cpu().numpy().astype(np.float32),
+                "joint_target": current_joint_target[0].detach().cpu().numpy().astype(np.float32),
+                "red_pose": local_pose(red_cube),
+                "green_pose": local_pose(green_cube),
+                "box_pose": local_pose(box),
+                "chunk": chunk_isaac.cpu().numpy().astype(np.float32),
+                "chunk_close_index": int(torch.nonzero(chunk_isaac[:, -1] < 0.5)[0, 0].item()),
+                "episode_success": False,
+            }
+        )
+        if len(snapshots) % 25 == 0:
+            save_snapshots()
+    target_initial_pos_w = get_root_pos_w(red_cube if target_color == "red" else green_cube)
     print(
         f"[Task] {task_instruction} "
         f"(layout={layout_index} pair_slot={pair_slot + 1}/{len(pair_order)} pair_order={'/'.join(pair_order)})",
         flush=True,
     )
+
+    residual = None
+    if args_cli.residual_mode != "off":
+        import math
+
+        from isaaclab_tasks.direct.so101_residual_grasp.residual_grasp_env import (
+            SO101ResidualGraspEnvCfg,
+            chunk_base_action,
+            dls_lift_dq,
+            residual_observation,
+            tcp_position,
+        )
+
+        if args_cli.residual_mode == "policy" and args_cli.residual_policy is None:
+            raise ValueError("--residual-mode policy requires --residual-policy.")
+        rcfg = SO101ResidualGraspEnvCfg()
+        policy_dt = rcfg.sim.dt * rcfg.decimation
+        residual = {
+            "cfg": rcfg,
+            "policy": (
+                torch.jit.load(args_cli.residual_policy, map_location=env.device).eval()
+                if args_cli.residual_mode == "policy"
+                else None
+            ),
+            "tcp_offset": torch.tensor(rcfg.tcp_offset, device=env.device).view(1, 3),
+            "scale": torch.tensor([rcfg.residual_scale_arm] * 5 + [rcfg.residual_scale_jaw], device=env.device),
+            # DirectRLEnv times out at max_episode_length - 1 policy steps.
+            "window_steps": (math.ceil(rcfg.episode_length_s / policy_dt) - 1) * rcfg.decimation,
+            "lift_start": int(round(rcfg.lift_test_start_s / rcfg.sim.dt)),
+            "lift_ramp": max(int(round(rcfg.lift_test_ramp_s / rcfg.sim.dt)), 1),
+            "jac_body_idx": ee_idx - 1 if robot.is_fixed_base else ee_idx,
+            "active": False,
+        }
+        if abs(rcfg.sim.dt - 1.0 / control_hz) > 1e-9:
+            raise RuntimeError("Residual env and inference env must share the control rate.")
+        print(
+            f"[Residual] mode={args_cli.residual_mode} window_steps={residual['window_steps']} "
+            f"lift_start={residual['lift_start']} policy={args_cli.residual_policy}",
+            flush=True,
+        )
+
+    def arm_jacobian() -> torch.Tensor:
+        jac = robot.root_physx_view.get_jacobians()[:, residual["jac_body_idx"], :3, :]
+        return jac[:, :, ordered_jids[:5]]
+
+    def start_residual_window(metrics: dict[str, torch.Tensor], chunk_isaac: torch.Tensor) -> None:
+        nearest_is_target = metrics["tcp_target_dist"][0].item() <= metrics["tcp_wrong_dist"][0].item()
+        grasp_cube = current_target_cube() if nearest_is_target else current_wrong_cube()
+        other_cube = current_wrong_cube() if nearest_is_target else current_target_cube()
+        chunk = chunk_isaac.to(env.device).unsqueeze(0)
+        residual.update(
+            {
+                "active": True,
+                "step": 0,
+                "chunk": chunk,
+                "close_idx": int(torch.nonzero(chunk[0, :, -1] < 0.5)[0, 0].item()),
+                "grasp": grasp_cube,
+                "other": other_cube,
+                "grasp_init": get_root_pos_w(grasp_cube).clone(),
+                "act": torch.zeros((1, 6), device=env.device),
+                "lift_dq": torch.zeros((1, 6), device=env.device),
+                "scripted_dq": (
+                    dls_lift_dq(arm_jacobian(), args_cli.residual_scripted_dz)
+                    if args_cli.residual_mode == "scripted"
+                    else torch.zeros((1, 6), device=env.device)
+                ),
+            }
+        )
+        print(
+            f"[Residual] start step={episode_step} nearest_is_target={nearest_is_target} "
+            f"close_idx={residual['close_idx']}",
+            flush=True,
+        )
+
+    def residual_window_target() -> tuple[torch.Tensor, bool]:
+        """Same base/residual/lift-test composition as SO101ResidualGraspEnv._apply_action."""
+        rcfg = residual["cfg"]
+        k = residual["step"]
+        ks = torch.tensor([k], device=env.device)
+        base = chunk_base_action(residual["chunk"], ks, rcfg.base_hold_steps)
+        if k % rcfg.decimation == 0:
+            if residual["policy"] is not None:
+                q = robot.data.joint_pos[:, ordered_jids]
+                qd = robot.data.joint_vel[:, ordered_jids]
+                tcp = tcp_position(
+                    robot.data.body_pos_w[:, ee_idx], robot.data.body_quat_w[:, ee_idx], residual["tcp_offset"]
+                )
+                grasp_pos = get_root_pos_w(residual["grasp"])
+                other_pos = get_root_pos_w(residual["other"])
+                root_quat = robot.data.root_quat_w
+                t = torch.tensor([k * rcfg.sim.dt], device=env.device)
+                close_time = residual["close_idx"] * rcfg.base_hold_steps * rcfg.sim.dt
+                obs = residual_observation(
+                    q,
+                    qd,
+                    base,
+                    chunk_base_action(residual["chunk"], ks, rcfg.base_hold_steps, step_offset=36),
+                    math_utils.quat_apply_inverse(root_quat, grasp_pos - tcp),
+                    grasp_pos[:, 2] - residual["grasp_init"][:, 2],
+                    math_utils.quat_apply_inverse(root_quat, other_pos - tcp),
+                    residual["act"],
+                    t / rcfg.episode_length_s,
+                    close_time - t,
+                )
+                residual["act"] = residual["policy"](obs).clamp(-1.0, 1.0)
+        if k == residual["lift_start"]:
+            residual["lift_dq"] = dls_lift_dq(arm_jacobian(), rcfg.lift_test_height)
+        ramp = min(max((k - residual["lift_start"]) / residual["lift_ramp"], 0.0), 1.0)
+        scripted_ramp = min(k / 36.0, 1.0)
+        target = (
+            base
+            + residual["act"] * residual["scale"]
+            + ramp * residual["lift_dq"]
+            + scripted_ramp * residual["scripted_dq"]
+        )
+        target[:, 5] = target[:, 5].clamp(0.0, 1.0)
+        residual["step"] += 1
+        done = residual["step"] >= residual["window_steps"]
+        if done:
+            lift = (get_root_pos_w(residual["grasp"])[0, 2] - residual["grasp_init"][0, 2]).item()
+            print(f"[Residual] end step={episode_step} grasp_cube_lift={lift:.4f}", flush=True)
+        return target, done
 
     def current_target_cube():
         return red_cube if target_color == "red" else green_cube
@@ -677,7 +983,7 @@ def main():
         nonlocal episode_step, policy_query_count, saturation_count, success_hold_count
         nonlocal current_joint_target, actions, target_color, task_instruction, wrong_initial_pos_w, current_layout
         nonlocal target_initial_z, max_target_z, min_target_bin_xy, min_wrong_bin_xy, min_ee_target, milestone_flags
-        nonlocal layout_index, pair_order, pair_slot, pair_episode_results
+        nonlocal layout_index, pair_order, pair_slot, pair_episode_results, target_initial_pos_w
         nonlocal current_action_chunk, current_action_chunk_index, current_action_chunk_len
         env.reset()
         if pair_slot >= len(pair_order):
@@ -685,7 +991,7 @@ def main():
             pair_order = choose_pair_order(layout_index)
             pair_slot = 0
             pair_episode_results = []
-            current_layout = sample_training_layout(env)
+            current_layout = sample_training_layout(env, args_cli.layout_mode)
         apply_training_layout(env, red_cube, green_cube, box, current_layout)
         current_joint_target = robot.data.joint_pos[:, ordered_jids].clone()
         actions[:] = current_joint_target
@@ -705,6 +1011,12 @@ def main():
         min_wrong_bin_xy = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
         min_ee_target = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
         milestone_flags = {key: False for key in milestone_flags}
+        grasp_diag.clear()
+        grasp_diag.update(new_grasp_diag())
+        snapshot_state.update({"armed": True, "count": 0, "close_cycles_at_snapshot": -1})
+        if residual is not None:
+            residual["active"] = False
+        target_initial_pos_w = get_root_pos_w(current_target_cube())
         print(
             f"[Task] {task_instruction} "
             f"(layout={layout_index} pair_slot={pair_slot + 1}/{len(pair_order)} pair_order={'/'.join(pair_order)})",
@@ -720,7 +1032,15 @@ def main():
         wrong_bin_xy = compute_xy_distance(wrong_pos_w, box_pos_w)
         wrong_motion_xy = compute_xy_distance(wrong_pos_w, wrong_initial_pos_w)
         ee_target_dist = compute_point_distance(ee_pos_w, target_pos_w)
+        ee_quat_w = robot.data.body_quat_w[:, ee_idx, :]
+        tcp_pos_w = ee_pos_w + math_utils.quat_apply(ee_quat_w, tcp_offset_b)
         return {
+            "tcp_pos_w": tcp_pos_w,
+            "tcp_target_dist": compute_point_distance(tcp_pos_w, target_pos_w),
+            "tcp_wrong_dist": compute_point_distance(tcp_pos_w, wrong_pos_w),
+            "tcp_target_xy": compute_xy_distance(tcp_pos_w, target_pos_w),
+            "tcp_wrong_xy": compute_xy_distance(tcp_pos_w, wrong_pos_w),
+            "target_motion_xy": compute_xy_distance(target_pos_w, target_initial_pos_w),
             "target_pos_w": target_pos_w,
             "wrong_pos_w": wrong_pos_w,
             "box_pos_w": box_pos_w,
@@ -737,6 +1057,26 @@ def main():
         min_target_bin_xy = torch.minimum(min_target_bin_xy, metrics["target_bin_xy"])
         min_wrong_bin_xy = torch.minimum(min_wrong_bin_xy, metrics["wrong_bin_xy"])
         min_ee_target = torch.minimum(min_ee_target, metrics["ee_target_dist"])
+        grasp_diag["min_tcp_target"] = min(grasp_diag["min_tcp_target"], metrics["tcp_target_dist"][0].item())
+        grasp_diag["min_tcp_wrong"] = min(grasp_diag["min_tcp_wrong"], metrics["tcp_wrong_dist"][0].item())
+        grasp_diag["max_target_motion"] = max(grasp_diag["max_target_motion"], metrics["target_motion_xy"][0].item())
+        jaw = robot.data.joint_pos[:, ordered_jids[-1]][0].item()
+        if jaw > 0.75:
+            grasp_diag["jaw_armed"] = True
+        elif grasp_diag["jaw_armed"] and jaw < 0.45:
+            grasp_diag["jaw_armed"] = False
+            grasp_diag["close_cycles"] += 1
+            # Signed TCP height relative to the target cube center (negative = below center).
+            close_dz = (metrics["tcp_pos_w"][0, 2] - metrics["target_pos_w"][0, 2]).item()
+            grasp_diag["dz_per_close"].append(round(close_dz, 4))
+            if grasp_diag["close_cycles"] == 1:
+                for key in ("tcp_target_dist", "tcp_wrong_dist", "tcp_target_xy", "tcp_wrong_xy"):
+                    out_key = "close_" + key.replace("_dist", "")
+                    grasp_diag[out_key] = metrics[key][0].item()
+                grasp_diag["close_tcp_dz"] = close_dz
+                tcp_local = metrics["tcp_pos_w"][0] - env.scene.env_origins[0]
+                grasp_diag["close_tcp_x"] = tcp_local[0].item()
+                grasp_diag["close_tcp_y"] = tcp_local[1].item()
 
     def print_progress(metrics: dict[str, torch.Tensor], sat_this_step: bool = False) -> None:
         jaw = robot.data.joint_pos[:, ordered_jids[-1]][0].item()
@@ -752,6 +1092,8 @@ def main():
             f"wrong_bin_xy={metrics['wrong_bin_xy'][0].item():.3f} "
             f"wrong_motion={metrics['wrong_motion_xy'][0].item():.3f} "
             f"ee_target={metrics['ee_target_dist'][0].item():.3f} "
+            f"tcp_target={metrics['tcp_target_dist'][0].item():.3f} "
+            f"tcp_wrong={metrics['tcp_wrong_dist'][0].item():.3f} "
             f"jaw={jaw:.3f}->{target_jaw:.3f} "
             f"success_hold={success_hold_count}/{args_cli.success_hold_steps} "
             f"sat_total={saturation_count} sat_now={sat_this_step}",
@@ -763,6 +1105,9 @@ def main():
         episode_number = attempted_episodes + 1
         attempted_episodes += 1
         saved_successes += int(success)
+        for snap in snapshots:
+            if snap["episode"] == episode_number:
+                snap["episode_success"] = success
         wrong_success_like = metrics["wrong_bin_xy"] < args_cli.success_threshold
         pair_episode_results.append(
             {
@@ -789,6 +1134,16 @@ def main():
             f"min_wrong_bin_xy={min_wrong_bin_xy[0].item():.4f} "
             f"max_target_z={max_target_z[0].item():.4f} "
             f"min_ee_target={min_ee_target[0].item():.4f} "
+            f"min_tcp_target={grasp_diag['min_tcp_target']:.4f} min_tcp_wrong={grasp_diag['min_tcp_wrong']:.4f} "
+            f"close_tcp_target={grasp_diag['close_tcp_target']:.4f} "
+            f"close_tcp_wrong={grasp_diag['close_tcp_wrong']:.4f} "
+            f"close_tcp_target_xy={grasp_diag['close_tcp_target_xy']:.4f} "
+            f"close_tcp_wrong_xy={grasp_diag['close_tcp_wrong_xy']:.4f} "
+            f"close_tcp_dz={grasp_diag['close_tcp_dz']:.4f} "
+            f"close_tcp_x={grasp_diag['close_tcp_x']:.4f} close_tcp_y={grasp_diag['close_tcp_y']:.4f} "
+            f"dz_per_close={','.join(str(v) for v in grasp_diag['dz_per_close']) or 'none'} "
+            f"close_cycles={grasp_diag['close_cycles']} max_target_motion={grasp_diag['max_target_motion']:.4f} "
+            f"layout_mode={args_cli.layout_mode} "
             f"policy_queries={policy_query_count} saturations={saturation_count} "
             f"steps={episode_step}",
             flush=True,
@@ -888,7 +1243,15 @@ def main():
                     reset_episode_state()
                     continue
 
-                if episode_step % policy_interval == 0:
+                if residual is not None and residual["active"]:
+                    window_target, window_done = residual_window_target()
+                    current_joint_target, _ = clamp_joint_targets(robot, ordered_jids, window_target)
+                    actions[:] = current_joint_target
+                    sat_this_step = False
+                    if window_done:
+                        residual["active"] = False
+                        current_action_chunk = None  # GR00T replans from the post-window state
+                elif episode_step % policy_interval == 0:
                     env.sim.render()
                     if current_action_chunk is None or current_action_chunk_index >= min(
                         args_cli.n_action_steps, current_action_chunk_len
@@ -911,30 +1274,48 @@ def main():
                             )
                         current_action_chunk_index = 0
                         policy_query_count += 1
-                    action_cpu = current_action_chunk[current_action_chunk_index]
-                    current_action_chunk_index += 1
+                        if args_cli.snapshot_out is not None or residual is not None:
+                            chunk_isaac = corl_motor_to_isaac_joint(
+                                torch.as_tensor(current_action_chunk[: args_cli.n_action_steps], dtype=torch.float32)
+                            )
+                            trigger_metrics = collect_episode_metrics()
+                            if grasp_trigger_due(trigger_metrics, chunk_isaac):
+                                if args_cli.snapshot_out is not None:
+                                    record_snapshot(trigger_metrics, chunk_isaac)
+                                if residual is not None:
+                                    start_residual_window(trigger_metrics, chunk_isaac)
+                                mark_trigger()
+                    if residual is not None and residual["active"]:
+                        window_target, _ = residual_window_target()
+                        current_joint_target, _ = clamp_joint_targets(robot, ordered_jids, window_target)
+                        actions[:] = current_joint_target
+                        sat_this_step = False
+                    else:
+                        action_cpu = current_action_chunk[current_action_chunk_index]
+                        current_action_chunk_index += 1
 
-                    action_motor = torch.as_tensor(action_cpu, dtype=torch.float32, device=env.device).reshape(1, -1)
-                    if action_motor.shape[-1] != env.action_manager.total_action_dim:
-                        raise RuntimeError(
-                            f"Policy action shape {tuple(action_motor.shape)} does not match env action dim "
-                            f"{env.action_manager.total_action_dim}."
-                        )
-                    action = corl_motor_to_isaac_joint(action_motor)
-                    current_joint_target, saturated = clamp_joint_targets(robot, ordered_jids, action)
-                    sat_this_step = bool(saturated[0].item())
-                    saturation_count += int(saturated[0].item())
-                    actions[:] = current_joint_target
+                        action_motor = torch.as_tensor(action_cpu, dtype=torch.float32, device=env.device)
+                        action_motor = action_motor.reshape(1, -1)
+                        if action_motor.shape[-1] != env.action_manager.total_action_dim:
+                            raise RuntimeError(
+                                f"Policy action shape {tuple(action_motor.shape)} does not match env action dim "
+                                f"{env.action_manager.total_action_dim}."
+                            )
+                        action = corl_motor_to_isaac_joint(action_motor)
+                        current_joint_target, saturated = clamp_joint_targets(robot, ordered_jids, action)
+                        sat_this_step = bool(saturated[0].item())
+                        saturation_count += int(saturated[0].item())
+                        actions[:] = current_joint_target
 
-                    if args_cli.debug_actions and policy_query_count <= 5:
-                        print(
-                            f"[Policy] ep_step={episode_step} query={policy_query_count} "
-                            f"chunk_index={current_action_chunk_index}/{current_action_chunk_len} "
-                            f"inference_ms={last_action_wall_time * 1000.0:.2f} "
-                            f"action_motor={[round(x, 4) for x in action_motor[0].detach().cpu().tolist()]} "
-                            f"action_isaac={[round(x, 4) for x in actions[0].detach().cpu().tolist()]}",
-                            flush=True,
-                        )
+                        if args_cli.debug_actions and policy_query_count <= 5:
+                            print(
+                                f"[Policy] ep_step={episode_step} query={policy_query_count} "
+                                f"chunk_index={current_action_chunk_index}/{current_action_chunk_len} "
+                                f"inference_ms={last_action_wall_time * 1000.0:.2f} "
+                                f"action_motor={[round(x, 4) for x in action_motor[0].detach().cpu().tolist()]} "
+                                f"action_isaac={[round(x, 4) for x in actions[0].detach().cpu().tolist()]}",
+                                flush=True,
+                            )
                 else:
                     sat_this_step = False
 
@@ -971,6 +1352,9 @@ def main():
             f"signals={_DIAG_RECEIVED_SIGNALS}",
             flush=True,
         )
+        save_snapshots()
+        if args_cli.snapshot_out is not None:
+            print(f"[Snapshot] saved {len(snapshots)} snapshots to {args_cli.snapshot_out}", flush=True)
         policy_client.close()
         env.close()
         simulation_app.close()
