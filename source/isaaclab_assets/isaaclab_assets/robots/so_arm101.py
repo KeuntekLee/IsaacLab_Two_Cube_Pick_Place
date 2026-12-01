@@ -28,11 +28,13 @@ from isaacsim.core.utils.rotations import euler_angles_to_quat
 STIFFNESS = 50.0
 DAMPING = 50.0
 EFFORT_LIMIT = 12.0
-SO101_ASSET_ROOT = os.environ.get("SO101_ASSET_ROOT", "/home/keuntek/IsaacLab/assets/robots")
+# <IsaacLab>/assets/robots after overlaying this repository; SO101_ASSET_ROOT overrides it.
+SO101_ASSET_ROOT = os.environ.get(
+    "SO101_ASSET_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), *[os.pardir] * 4, "assets", "robots")
+)
 SO_ARM101_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=os.path.join(SO101_ASSET_ROOT, "SO-ARM101-USD-NO-CAMERA.usd"),
-        #usd_path="/home/keuntek/IsaacLab/assets/robots/SO-ARM101-USD.usd",
         activate_contact_sensors=False,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,

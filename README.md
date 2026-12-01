@@ -1,12 +1,46 @@
-# IsaacLab SO101 Two-Cube Pick-and-Place
+# IsaacLab SO101 Two-Cube Pick-and-Place: GR00T-N1.5 + Residual RL
 
-This repository contains the project-specific files for a single SO101 arm task-conditioned two-cube pick-and-place experiment in Isaac Lab.
+Language-conditioned pick-and-place in Isaac Lab. One SO101 arm, a red cube, a green cube, a fixed bin, and a prompt
+that names the cube to place ("Pick the green cube and place it in the bin.").
 
-The task places one SO101 arm, a red cube, a green cube, and a fixed bin in the scene. A language-conditioned policy must pick the cube named by the task prompt and place it in the bin. The repository focuses on paired red/green data generation and inference with SmolVLA or GR00T-N1.5.
+The repository covers the whole pipeline:
 
-On top of the fine-tuned GR00T-N1.5 policy, it adds a **residual RL stage**: a small PPO policy that corrects the
-frozen GR00T action chunks only during the grasp. In the paired evaluation it raises task success from 52.5% to
-71.25% and pair success from 25% to 47.5% (see [Residual RL on the Grasp Phase](#residual-rl-on-the-grasp-phase)).
+1. **Paired counterfactual data generation.** A DiffIK + ROS2/MoveIt teacher records red and green demonstrations
+   on the same layout, so only the prompt differs within a pair.
+2. **VLA fine-tuning.** GR00T-N1.5 (and SmolVLA) are trained on that data. Training uses the upstream repositories;
+   this repository provides the dataset converter and the inference/evaluation scripts.
+3. **Failure diagnosis.** Paired evaluation tools show that GR00T's failures are mostly grasp precision, not color
+   grounding.
+4. **Residual RL.** A small PPO policy corrects GR00T's action chunks during the grasp.
+5. **In-loop evaluation.** The same layouts and prompts are run with and without the residual policy.
+
+```mermaid
+flowchart LR
+  A["MoveIt teacher<br/>paired red/green demos"] --> B["GR00T-N1.5 fine-tune<br/>(upstream Isaac-GR00T)"]
+  B --> C["Paired eval<br/>failure diagnosis"]
+  C --> D["Pre-grasp snapshots<br/>from GR00T rollouts"]
+  D --> E["PPO residual policy<br/>(GR00T frozen)"]
+  E --> F["In-loop eval<br/>GR00T + residual"]
+```
+
+**The VLA itself is not modified.** GR00T-N1.5 weights stay frozen. RL trains a separate ~110k-parameter MLP
+(39-D state in, 6 joint corrections out) that is active only for 3 s around each grasp attempt. In the paired
+evaluation this raises task success from 52.5% to 71.25% and pair success from 25% to 47.5%.
+
+## Contents
+
+- [Results at a Glance](#results-at-a-glance)
+- [Requirements and Model Availability](#requirements-and-model-availability)
+- [Setup](#setup)
+- [Repository Layout](#repository-layout)
+- [Common Isaac Lab Environment](#common-isaac-lab-environment), [ROS2 / MoveIt Bridge](#ros2--moveit-bridge),
+  [Data Generation](#data-generation)
+- [SmolVLA Inference](#smolvla-inference)
+- [GR00T-N1.5 Dataset Conversion](#gr00t-n15-dataset-conversion)
+- [GR00T-N1.5 Inference and Evaluation](#gr00t-n15-inference-and-evaluation)
+- [Residual RL on the Grasp Phase](#residual-rl-on-the-grasp-phase)
+- [Future Work](#future-work)
+- [Notes](#notes)
 
 ## Results at a Glance
 
@@ -20,7 +54,7 @@ succeeded 9 times and with the residual 18 times.
 
 ![Paired GR00T evaluation with and without the residual grasp policy](docs/residual_rl_results.png)
 
-| Same 40 layouts x {red, green} prompt | GR00T only | + scripted -1 cm | + PPO residual | + PPO residual, hand-off penalty |
+| Same 40 layouts x {red, green} prompt | GR00T only (zero residual)* | + scripted -1 cm | + PPO residual | + PPO residual, hand-off penalty |
 |---|---|---|---|---|
 | Task success | 52.5% | 60.0% | 67.5% | **71.25%** |
 | Pair success (both colors) | 25.0% | 30.0% | 45.0% | **47.5%** |
@@ -28,96 +62,119 @@ succeeded 9 times and with the residual 18 times.
 | Lifted, then released short of the bin | 2 | 2 | 16 | 10 |
 | Pairs where the prompt changed the chosen cube | 97% | 97% | 100% | 100% |
 
+\* `--residual-mode zero`: the grasp window runs with a zero residual, i.e. GR00T's own chunk plus the same 4 cm lift
+test, so all columns share the same control flow. Plain GR00T without the window (`off`) on the same layouts gave
+52.5% task and 22.5% pair success.
+
 - GR00T-only failures are mostly grasp precision: the jaw closes too high above the cube center or misses in XY.
   Color grounding errors appear only when the two cubes are closer than ~6.5 cm.
-- The residual policy learned exactly that correction: on held-out snapshots it closes ~11 mm deeper (median TCP-cube
-  height +4.1 mm -> -11.0 mm) and cuts the XY error of rescued grasps from 20 mm to 6.5 mm.
+- The residual policy learned exactly that correction. On held-out snapshots it closes the jaw 11 mm below the cube
+  center instead of 4 mm above it (medians), and cuts the XY error of rescued grasps from 20 mm to 6.5 mm.
 - Handing control back to GR00T is the remaining bottleneck: some rescued grasps are released before the bin.
   Penalizing the arm residual at hand-off reduced these failures from 16 to 10.
 - Each condition is one 80-episode run on one layout seed, so differences of a few points are within run-to-run
   variation.
 
-This is not a full Isaac Lab fork. Copy or overlay these files into an existing Isaac Lab checkout.
+## Requirements and Model Availability
 
-## Included Files
+Tested with:
 
-```text
-assets/robots/SO-ARM101-USD-NO-CAMERA.usd
-source/isaaclab_assets/isaaclab_assets/robots/so_arm101.py
-scripts/environments/state_machine/bimanual_config/so101_two_cube_choice_env_cfg.py
-scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_green_motor_paired_random_recovery_moveit_phase.py
-scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_smolvla_green_red_10hz_paired_inference.py
-scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py
-scripts/tools/convert_lerobot_v3_to_gr00t_n15.py
-scripts/tools/analyze_paired_log.py
-scripts/tools/run_gr00t_layout_modes.sh
-scripts/tools/gr00t_server_env.sh
-scripts/residual_rl/collect_snapshots.sh
-scripts/residual_rl/check_env.py
-scripts/residual_rl/export_and_eval.py
-scripts/residual_rl/analyze_policy.py
-scripts/residual_rl/deploy_eval.sh
-scripts/residual_rl/record_comparison.sh
-scripts/tools/compose_comparison_video.py
-source/isaaclab_tasks/isaaclab_tasks/direct/so101_residual_grasp/
-residual_rl/snapshots/training_seed{101,102,103}.npz
-residual_rl/policy/policy.pt
-residual_rl/policy/model_699.pt
-residual_rl/policy/params/{env,agent}.yaml
-patches/rsl_rl_train_no_random_initial_episode_length.patch
-docs/residual_rl_results.png
-docs/residual_rl_comparison.{gif,mp4}
-```
+| Component | Version |
+|---|---|
+| Isaac Sim | 5.1.0 |
+| Isaac Lab | 2.3.2 |
+| rsl-rl-lib | 5.0.1 (residual RL training) |
+| PyTorch | 2.7.0 (CUDA 12.8) |
+| GPU | 1x RTX 3090 (24 GB): GR00T server + 3 Isaac Lab clients, or 2048-env PPO training |
+| GR00T | [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T) N1.5 in its own Python env, served over ZMQ |
+| Data generation | ROS2 Humble + MoveIt ([SO-ARM101_MoveIt_IsaacSim](https://github.com/MuammerBay/SO-ARM101_MoveIt_IsaacSim)) |
 
-The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts are intentionally not included.
+| Artifact | In this repository |
+|---|---|
+| Residual policy (`residual_rl/policy/policy.pt`, TorchScript) | yes |
+| Pre-grasp snapshots used for RL (`residual_rl/snapshots/`) | yes |
+| Generated datasets | no |
+| Fine-tuned GR00T-N1.5 checkpoint (7.1 GB) | **no, not yet published** |
 
-## File Roles
-
-- `so101_two_cube_choice_env_cfg.py`: Isaac Lab ManagerBasedEnv configuration for the single SO101 two-cube scene.
-- `so_arm101.py`: SO101 articulation asset configuration. It loads `SO-ARM101-USD-NO-CAMERA.usd`.
-- `pick_and_place_so101_two_cube_choice_green_motor_paired_random_recovery_moveit_phase.py`: teacher/data-generation script. It uses DiffIK for pose-to-joint proposals and ROS2/MoveIt for joint-space path planning.
-- `pick_and_place_so101_two_cube_choice_smolvla_green_red_10hz_paired_inference.py`: paired SmolVLA inference/evaluation script.
-- `pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py`: paired GR00T-N1.5 inference/evaluation script using an external ZMQ inference server.
-- `convert_lerobot_v3_to_gr00t_n15.py`: narrow converter from the generated LeRobot v3 dataset layout to the per-episode GR00T-N1.5 dataset layout.
-- `analyze_paired_log.py`: turns a GR00T inference log into a JSON summary: success/pair success, failure categories,
-  prompt sensitivity, milestone timing, and grasp geometry at the first jaw close.
-- `run_gr00t_layout_modes.sh` / `gr00t_server_env.sh`: start one GR00T server and evaluate several layout modes;
-  the env file holds the shared server settings (`GR00T_REPO`, `GR00T_CKPT`, ...).
-- `so101_residual_grasp/`: Isaac Lab DirectRLEnv `Isaac-SO101-ResidualGrasp-Direct-v0` and its rsl_rl PPO config.
-- `scripts/residual_rl/`: snapshot collection, env sanity check, policy export + held-out eval, behavior analysis,
-  the deployed (GR00T-in-the-loop) evaluation, and paired video recording.
-- `compose_comparison_video.py`: puts two runs' per-episode videos side by side (MP4, optional GIF).
-- `residual_rl/`: recorded snapshots, the released residual policy, and its training params.
+The residual policy only works on top of the GR00T checkpoint it was trained with; its snapshots and base actions
+come from that policy (training details in [Notes](#notes)). Reproducing the residual results therefore needs that
+checkpoint, or retraining the residual against your own GR00T fine-tune with the same scripts.
 
 ## Setup
 
-Start from a working Isaac Lab installation. From the root of this repository:
+This is not a full Isaac Lab fork. Overlay these files onto an existing Isaac Lab checkout. The commands below use
+these placeholders:
 
 ```bash
-rsync -a assets/ /home/keuntek/IsaacLab/assets/
-rsync -a source/ /home/keuntek/IsaacLab/source/
-rsync -a scripts/ /home/keuntek/IsaacLab/scripts/
-rsync -a residual_rl/ /home/keuntek/IsaacLab/residual_rl/
+export ISAACLAB_ROOT=/path/to/IsaacLab                       # Isaac Lab checkout
+export ISAACSIM_PREFIX=/path/to/miniforge3/envs/isaacsim     # conda env with Isaac Sim / Isaac Lab
+export MOVEIT_WS=/path/to/SO-ARM101_MoveIt_IsaacSim          # ROS2 MoveIt workspace (data generation only)
+export GR00T_REPO=/path/to/Isaac-GR00T                       # GR00T inference server
+export GR00T_PYTHON=/path/to/miniforge3/envs/gr00t/bin/python
+export GR00T_CKPT=/path/to/gr00t_n15_checkpoint
+```
+
+From the root of this repository:
+
+```bash
+for d in assets source scripts residual_rl; do rsync -a "$d/" "$ISAACLAB_ROOT/$d/"; done
 # Residual RL training only: adds --no_random_initial_episode_length to the rsl_rl train script.
-(cd /home/keuntek/IsaacLab && git apply /path/to/this/repo/patches/rsl_rl_train_no_random_initial_episode_length.patch)
+git -C "$ISAACLAB_ROOT" apply "$PWD/patches/rsl_rl_train_no_random_initial_episode_length.patch"
 ```
 
-If your Isaac Lab checkout is not `/home/keuntek/IsaacLab`, set the SO101 asset root before running scripts:
+The robot asset is loaded from `$ISAACLAB_ROOT/assets/robots`; set `SO101_ASSET_ROOT` to use another directory.
+All scripts are launched from `$ISAACLAB_ROOT` with `./isaaclab.sh`. The GR00T helper scripts read `GR00T_REPO`,
+`GR00T_CKPT`, `GR00T_PYTHON`, and `ISAACSIM_PREFIX` (see `scripts/tools/gr00t_server_env.sh`).
 
-```bash
-export SO101_ASSET_ROOT=/path/to/IsaacLab/assets/robots
-```
+## Repository Layout
 
-The scripts assume they are launched from the Isaac Lab root with `./isaaclab.sh`.
+Scene and robot:
+
+- `assets/robots/SO-ARM101-USD-NO-CAMERA.usd`, `source/isaaclab_assets/isaaclab_assets/robots/so_arm101.py`:
+  SO101 asset and articulation config.
+- `scripts/environments/state_machine/bimanual_config/so101_two_cube_choice_env_cfg.py`: ManagerBasedEnv config
+  of the single-arm two-cube scene.
+
+Data generation and VLA inference:
+
+- `scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_green_motor_paired_random_recovery_moveit_phase.py`:
+  teacher / data generation (DiffIK pose-to-joint proposals, ROS2/MoveIt joint-space planning, paired LeRobot output).
+- `scripts/tools/convert_lerobot_v3_to_gr00t_n15.py`: LeRobot v3 to per-episode GR00T-N1.5 dataset layout.
+- `scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_smolvla_green_red_10hz_paired_inference.py`:
+  paired SmolVLA inference.
+- `scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py`: paired GR00T-N1.5
+  inference over ZMQ, with layout modes, grasp diagnostics, snapshot recording, residual deployment, and video.
+
+Evaluation tools (`scripts/tools/`):
+
+- `analyze_paired_log.py`: GR00T inference log to a JSON summary (success / pair success, failure categories,
+  prompt sensitivity, milestone timing, grasp geometry at the first jaw close).
+- `run_gr00t_layout_modes.sh`, `gr00t_server_env.sh`: one GR00T server, several layout modes; shared server settings.
+- `compose_comparison_video.py`: two runs' per-episode videos side by side (MP4, optional GIF).
+
+Residual RL:
+
+- `source/isaaclab_tasks/isaaclab_tasks/direct/so101_residual_grasp/`: DirectRLEnv
+  `Isaac-SO101-ResidualGrasp-Direct-v0` and its rsl_rl PPO config.
+- `scripts/residual_rl/`: `collect_snapshots.sh`, `check_env.py`, `export_and_eval.py`, `analyze_policy.py`,
+  `deploy_eval.sh`, `record_comparison.sh`.
+- `residual_rl/snapshots/training_seed{101,102,103}.npz`: pre-grasp states recorded in the GR00T loop.
+- `residual_rl/policy/`: `policy.pt` (TorchScript actor + observation normalizer, used for deployment),
+  `model_699.pt` (full rsl_rl checkpoint: actor, critic, optimizer; for resuming or re-exporting), `params/` (training
+  config).
+- `patches/rsl_rl_train_no_random_initial_episode_length.patch`.
+- `docs/`: result figure and comparison videos.
+
+The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts are intentionally not included.
 
 ## Common Isaac Lab Environment
 
 Use the Isaac Sim conda environment and ROS2 bridge exports before running Isaac Lab scripts that interact with ROS2:
 
 ```bash
-cd /home/keuntek/IsaacLab
-source /home/keuntek/miniforge3/bin/activate isaacsim
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/home/keuntek/miniforge3/envs/isaacsim/lib/python3.11/site-packages/isaacsim/exts/isaacsim.ros2.bridge/humble/lib
+cd "$ISAACLAB_ROOT"
+conda activate isaacsim
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$ISAACSIM_PREFIX/lib/python3.11/site-packages/isaacsim/exts/isaacsim.ros2.bridge/humble/lib
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export ROS_DISTRO=humble
 export PYTHONUNBUFFERED=1
@@ -130,13 +187,13 @@ The data-generation script does not plan trajectories internally. It publishes j
 External workspace:
 
 ```text
-/home/keuntek/Research/SO-ARM101_MoveIt_IsaacSim
+$MOVEIT_WS  (e.g. a clone of SO-ARM101_MoveIt_IsaacSim)
 ```
 
 That workspace was originally cloned from `MuammerBay/SO-ARM101_MoveIt_IsaacSim`. The project-specific IsaacLab bridge script is:
 
 ```text
-/home/keuntek/Research/SO-ARM101_MoveIt_IsaacSim/scripts/isaaclab_ompl_bridge.py
+$MOVEIT_WS/scripts/isaaclab_ompl_bridge.py
 ```
 
 The IsaacLab data-generation script uses these topics by default:
@@ -164,7 +221,7 @@ Typical ROS terminals:
 
 ```bash
 # Terminal 1: MoveIt
-cd /home/keuntek/Research/SO-ARM101_MoveIt_IsaacSim
+cd "$MOVEIT_WS"
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 ros2 launch so_arm_moveit_config demo.launch.py
@@ -172,7 +229,7 @@ ros2 launch so_arm_moveit_config demo.launch.py
 
 ```bash
 # Terminal 2: IsaacLab <-> MoveIt bridge
-cd /home/keuntek/Research/SO-ARM101_MoveIt_IsaacSim
+cd "$MOVEIT_WS"
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 python scripts/isaaclab_ompl_bridge.py \
@@ -245,9 +302,9 @@ The first five values are CoRL-style motor-space values fitted from the CoRL2026
 Example 200-episode collection:
 
 ```bash
-cd /home/keuntek/IsaacLab
-source /home/keuntek/miniforge3/bin/activate isaacsim
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/home/keuntek/miniforge3/envs/isaacsim/lib/python3.11/site-packages/isaacsim/exts/isaacsim.ros2.bridge/humble/lib
+cd "$ISAACLAB_ROOT"
+conda activate isaacsim
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$ISAACSIM_PREFIX/lib/python3.11/site-packages/isaacsim/exts/isaacsim.ros2.bridge/humble/lib
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export ROS_DISTRO=humble
 
@@ -274,10 +331,11 @@ Important collection behavior:
 ## SmolVLA Inference
 
 The SmolVLA inference script expects a LeRobot `pretrained_model` directory and evaluates paired prompt swaps.
+SmolVLA was an earlier baseline; the evaluation and residual RL results in this README use GR00T-N1.5.
 
 ```bash
-cd /home/keuntek/IsaacLab
-source /home/keuntek/miniforge3/bin/activate isaacsim
+cd "$ISAACLAB_ROOT"
+conda activate isaacsim
 
 LIVESTREAM=1 ./isaaclab.sh -p \
   scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_smolvla_green_red_10hz_paired_inference.py \
@@ -285,7 +343,7 @@ LIVESTREAM=1 ./isaaclab.sh -p \
   --num_episodes 10 \
   --device cpu \
   --policy-device cuda \
-  --checkpoint /home/keuntek/Research/robotics/outputs/so101_two_cube_green_red_recovery_paired_10hz/checkpoints/040000/pretrained_model \
+  --checkpoint /path/to/smolvla_run/checkpoints/040000/pretrained_model \
   --n-action-steps 20 \
   --max_episode_steps 2000 \
   --task-sampling alternate \
@@ -299,7 +357,7 @@ Use `--task-sampling red` or `--task-sampling green` to evaluate one prompt colo
 After creating a LeRobot v3 dataset, convert it to the GR00T-N1.5 per-episode layout:
 
 ```bash
-cd /home/keuntek/IsaacLab
+cd "$ISAACLAB_ROOT"
 python scripts/tools/convert_lerobot_v3_to_gr00t_n15.py \
   --source ./dataset/so101_two_cube_green_red_recovery_paired_10hz \
   --target ./dataset/so101_two_cube_green_red_recovery_paired_10hz_gr00t
@@ -317,16 +375,16 @@ action.gripper
 annotation.human.task_description
 ```
 
-## GR00T-N1.5 Inference
+## GR00T-N1.5 Inference and Evaluation
 
 GR00T runs in a separate Python/CUDA environment as a ZMQ server. Start it first from the Isaac-GR00T repository:
 
 ```bash
-cd /home/keuntek/Research/robotics/Isaac-GR00T
-source /home/keuntek/miniforge3/bin/activate gr00t
+cd "$GR00T_REPO"
+conda activate gr00t
 
 python scripts/inference_service.py --server \
-  --model-path /home/keuntek/Research/robotics/outputs/so101_two_cube_green_red_gr00t_n15_action_lora/checkpoint-3000 \
+  --model-path "$GR00T_CKPT" \
   --embodiment-tag new_embodiment \
   --data-config so100_dualcam \
   --denoising-steps 4 \
@@ -334,11 +392,13 @@ python scripts/inference_service.py --server \
   --port 5555
 ```
 
+The results in this README were produced with the checkpoint described in [Notes](#notes).
+
 Then run Isaac Lab:
 
 ```bash
-cd /home/keuntek/IsaacLab
-source /home/keuntek/miniforge3/bin/activate isaacsim
+cd "$ISAACLAB_ROOT"
+conda activate isaacsim
 
 LIVESTREAM=1 ./isaaclab.sh -p \
   scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py \
@@ -375,12 +435,12 @@ All options default to the original behavior.
 ### Layout-Mode Evaluation
 
 ```bash
-export GR00T_REPO=/path/to/Isaac-GR00T GR00T_CKPT=/path/to/gr00t_checkpoint
-export GR00T_PYTHON=/path/to/envs/gr00t/bin/python ISAACSIM_PREFIX=/path/to/envs/isaacsim
+# With the Setup placeholders exported:
 NUM_EPISODES=80 ./scripts/tools/run_gr00t_layout_modes.sh training close offgrid
 ```
 
-GR00T-only results (80 episodes each):
+GR00T-only results (plain GR00T, `--residual-mode off`, 80 episodes each, layouts not seeded, so the numbers differ
+slightly from the seed-7 table in [Results at a Glance](#results-at-a-glance)):
 
 | Layout mode | Task success | Pair success | Pairs where the prompt changed the chosen cube | Main failure |
 |---|---|---|---|---|
@@ -428,10 +488,7 @@ applied to a chunked VLA policy, similar to [ResiP](https://arxiv.org/abs/2407.1
 ### Reproduce
 
 ```bash
-cd /path/to/IsaacLab
-export GR00T_REPO=/path/to/Isaac-GR00T GR00T_CKPT=/path/to/gr00t_checkpoint
-export GR00T_PYTHON=/path/to/envs/gr00t/bin/python ISAACSIM_PREFIX=/path/to/envs/isaacsim
-
+# From $ISAACLAB_ROOT, with the Setup placeholders exported.
 # 1. Record pre-grasp snapshots from GR00T rollouts (already included in residual_rl/snapshots/).
 NUM_EPISODES=80 SEEDS="101 102 103" ./scripts/residual_rl/collect_snapshots.sh
 
@@ -509,14 +566,26 @@ jaw timing.
 episodes), but only 75% of those were then completed by GR00T, versus 91% in `zero` mode. The extra failures
 are mostly cubes that GR00T alone would not have grasped. GR00T resumes from a state its own rollouts rarely reach and
 opens the jaw ~6 cm before the bin. Cube location and grasp depth do not separate these failures from successes;
-the arm residual left at the hand-off does matter. Penalizing it raised GR00T's completion rate after hand-off to 85% (55 of 65).
+the arm residual left at the hand-off does matter. Penalizing it raised GR00T's completion rate after hand-off to
+85% (55 of 65).
 
-Limitations: simulation only; one 80-episode run per condition on one layout seed; the GR00T checkpoint is not
-included (see Notes).
+Limitations: simulation only; one 80-episode run per condition on one layout seed; the residual acts in a fixed 3 s
+window and cannot fix color grounding; the GR00T checkpoint is not published yet (see
+[Requirements and Model Availability](#requirements-and-model-availability)).
+
+## Future Work
+
+- **Distill the residual back into the VLA.** Collect successful GR00T + residual rollouts and fine-tune GR00T on
+  them (as in [RLDG](https://arxiv.org/abs/2412.09858)), so a single model grasps precisely and the hand-off problem
+  disappears.
+- **Steer GR00T instead of adding to it.** Learn the flow-matching noise with RL
+  ([DSRL](https://arxiv.org/abs/2506.15799)), which keeps actions on GR00T's own action manifold.
+- **Cover the rest of the task.** Extend the residual window through transport and release, and target the
+  close-cube color grounding errors.
 
 ## Notes
 
-- Datasets and checkpoints are not included in this repository.
+- Datasets and the GR00T / SmolVLA checkpoints are not included in this repository.
 - The bin USD is loaded from Isaac Lab Nucleus assets: `Mimic/nut_pour_task/nut_pour_assets/sorting_bin_blue.usd`.
 - The green cube is internally still named `blue_cube` in the environment cfg for compatibility with earlier scripts.
 - The scripts use top and wrist/gripper cameras and hide debug markers during dataset recording.
