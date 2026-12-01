@@ -54,7 +54,6 @@ residual_rl/snapshots/training_seed{101,102,103}.npz
 residual_rl/policy/policy.pt
 residual_rl/policy/model_699.pt
 residual_rl/policy/params/{env,agent}.yaml
-residual_rl/results/
 patches/rsl_rl_train_no_random_initial_episode_length.patch
 docs/residual_rl_results.png
 ```
@@ -76,7 +75,7 @@ The old red/blue, non-paired, oblique-45, and intermediate diagnostic scripts ar
 - `so101_residual_grasp/`: Isaac Lab DirectRLEnv `Isaac-SO101-ResidualGrasp-Direct-v0` and its rsl_rl PPO config.
 - `scripts/residual_rl/`: snapshot collection, env sanity check, policy export + held-out eval, behavior analysis,
   and the deployed (GR00T-in-the-loop) evaluation.
-- `residual_rl/`: recorded snapshots, the released residual policy, its training params, and the result JSONs.
+- `residual_rl/`: recorded snapshots, the released residual policy, and its training params.
 
 ## Setup
 
@@ -366,7 +365,7 @@ export GR00T_PYTHON=/path/to/envs/gr00t/bin/python ISAACSIM_PREFIX=/path/to/envs
 NUM_EPISODES=80 ./scripts/tools/run_gr00t_layout_modes.sh training close offgrid
 ```
 
-GR00T-only results (80 episodes each, `residual_rl/results/gr00t_eval/`):
+GR00T-only results (80 episodes each):
 
 | Layout mode | Task success | Pair success | Pairs where the prompt changed the chosen cube | Main failure |
 |---|---|---|---|---|
@@ -467,7 +466,7 @@ Notes:
 
 ### Results
 
-Held-out snapshots (seed 103, 115 snapshots, 2 rollouts each with reset noise; `residual_rl/results/heldout_eval_*.json`):
+Held-out snapshots (seed 103, 115 snapshots, 2 rollouts each with reset noise):
 
 | | Zero residual | Stage 1 (iter 400) | Stage 2 (iter 699) |
 |---|---|---|---|
@@ -475,14 +474,14 @@ Held-out snapshots (seed 103, 115 snapshots, 2 rollouts each with reset noise; `
 | Snapshots fixed / broken | - | 45 / 0 | 57 / 1 |
 | Mean arm residual at hand-off | 0 | 0.050 rad | 0.041 rad |
 
-What the policy changed (no reset noise, `residual_rl/results/policy_behavior_iter699.json`):
+What the policy changed (no reset noise):
 
 | At the first jaw close | Zero residual | Residual policy |
 |---|---|---|
 | TCP height relative to cube center (median) | +4.1 mm | -11.0 mm |
 | TCP-cube XY error on the 58 rescued snapshots (median) | 20.3 mm | 6.5 mm |
 
-In the GR00T loop (`residual_rl/results/deploy/`), see [Results at a Glance](#results-at-a-glance). The scripted
+In the GR00T loop, see [Results at a Glance](#results-at-a-glance). The scripted
 "close 1 cm lower" rule recovers less than half of the learned policy's gain (+7.5 vs. +18.75 points). The learned residual also corrects XY
 and the jaw timing.
 
