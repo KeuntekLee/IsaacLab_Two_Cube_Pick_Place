@@ -58,7 +58,14 @@ episodes, including both prompts on one layout: [docs/residual_rl_comparison.mp4
 (4 episodes, 56 s). The clips are episodes where the two runs differ; in that 24-episode recording GR00T alone
 succeeded 9 times and with the residual 18 times.
 
-![Paired GR00T evaluation with and without the residual grasp policy](docs/residual_rl_results.png)
+![GR00T-N1.5 alone vs. the RLDX-1.1 LoRA fine-tune on the same layout and prompt](docs/rldx_comparison.gif)
+
+Same recording setup with a different VLA instead of the residual. Left: GR00T-N1.5 alone closes the jaw but misses the
+red cube. Right: the RLDX-1.1 LoRA fine-tune (no RL) grasps it and places it in the bin. More episodes, including
+both prompts on one layout: [docs/rldx_comparison.mp4](docs/rldx_comparison.mp4) (4 episodes). On the same 24
+episodes RLDX succeeded 18 times (7 of 12 pairs), GR00T alone 9 times (1 of 12 pairs).
+
+![Paired evaluation: GR00T-N1.5 with and without the residual grasp policy, and the RLDX-1.1 LoRA fine-tune](docs/results.png)
 
 | Same 40 layouts x {red, green} prompt | GR00T only (zero residual)* | + scripted -1 cm | + PPO residual | + PPO residual, hand-off penalty |
 |---|---|---|---|---|
@@ -171,6 +178,7 @@ RLDX-1.1:
   paired inference script with only the policy I/O swapped (same layouts, metrics, and log format).
 - `scripts/rldx/so101_two_cube_config.py`: RLDX modality config for the dataset (`GENERAL_EMBODIMENT` slot).
 - `scripts/rldx/train_lora.sh`, `scripts/rldx/eval_ckpts.sh`: LoRA training and the checkpoint evaluation loop.
+- `scripts/rldx/record_videos.sh`: RLDX rollout videos on the same layouts as the GR00T recordings.
 
 Evaluation tools (`scripts/tools/`):
 
@@ -178,6 +186,7 @@ Evaluation tools (`scripts/tools/`):
   prompt sensitivity, milestone timing, grasp geometry at the first jaw close).
 - `run_gr00t_layout_modes.sh`, `gr00t_server_env.sh`: one GR00T server, several layout modes; shared server settings.
 - `compose_comparison_video.py`: two runs' per-episode videos side by side (MP4, optional GIF).
+- `plot_results.py`: the results figure in `docs/results.png`.
 
 Residual RL:
 
@@ -645,6 +654,12 @@ huggingface-cli download HAEILx/RLDX-1.1-FT-SO101-TwoCube-LoRA --local-dir RLDX-
 # Paired evaluation (starts and stops one RLDX server per checkpoint).
 RLDX_REPO=/path/to/RLDX-1 ISAACSIM_PREFIX=$ISAACSIM_PREFIX \
   ./scripts/rldx/eval_ckpts.sh /path/to/RLDX-1.1-FT-SO101-TwoCube-LoRA
+
+# Videos on the GR00T recording layouts, then GR00T only vs. RLDX side by side.
+RLDX_REPO=/path/to/RLDX-1 ISAACSIM_PREFIX=$ISAACSIM_PREFIX CKPT=/path/to/RLDX-1.1-FT-SO101-TwoCube-LoRA \
+  LABEL="RLDX-1.1 LoRA (8k)" ./scripts/rldx/record_videos.sh
+python scripts/tools/compose_comparison_video.py --left residual_rl/videos/gr00t_only \
+  --right residual_rl/videos/rldx_lora --episodes 1 2 16 18 --max-seconds 14 --out docs/rldx_comparison.mp4
 ```
 
 To run the client against a server you started yourself:
