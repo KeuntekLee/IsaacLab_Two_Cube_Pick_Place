@@ -1,4 +1,4 @@
-# IsaacLab SO101 Two-Cube Pick-and-Place: GR00T-N1.5 + Residual RL
+# IsaacLab SO101 Two-Cube Pick-and-Place: GR00T-N1.5, RLDX-1.1, and Residual RL
 
 Language-conditioned pick-and-place in Isaac Lab. One SO101 arm, a red cube, a green cube, a fixed bin, and a prompt
 that names the cube to place ("Pick the green cube and place it in the bin.").
@@ -7,8 +7,9 @@ The repository covers the whole pipeline:
 
 1. **Paired counterfactual data generation.** A DiffIK + ROS2/MoveIt teacher records red and green demonstrations
    on the same layout, so only the prompt differs within a pair.
-2. **VLA fine-tuning.** GR00T-N1.5 (and SmolVLA) are trained on that data. Training uses the upstream repositories;
-   this repository provides the dataset converter and the inference/evaluation scripts.
+2. **VLA fine-tuning.** GR00T-N1.5 (and SmolVLA) are trained on that data with the upstream repositories; this
+   repository provides the dataset converter and the inference/evaluation scripts. RLDX-1.1 is fine-tuned with LoRA
+   on the same data (training script included, checkpoint on Hugging Face).
 3. **Failure diagnosis.** Paired evaluation tools show that GR00T's failures are mostly grasp precision, not color
    grounding.
 4. **Residual RL.** A small PPO policy corrects GR00T's action chunks during the grasp.
@@ -23,7 +24,11 @@ flowchart LR
   E --> F["In-loop eval<br/>GR00T + residual"]
 ```
 
-**The VLA itself is not modified.** GR00T-N1.5 weights stay frozen. RL trains a separate ~110k-parameter MLP
+**Two ways to fix GR00T's grasp failures.** (a) Residual RL, below, leaves GR00T frozen. (b) A LoRA fine-tune of
+[RLDX-1.1](https://huggingface.co/RLWRLD/RLDX-1.1-PT) on the same 300 demonstrations reaches 88.75% task and 77.5%
+pair success on the same layouts ([RLDX-1.1 LoRA Fine-Tune](#rldx-11-lora-fine-tune)).
+
+**In the residual RL stage the VLA itself is not modified.** GR00T-N1.5 weights stay frozen. RL trains a separate ~110k-parameter MLP
 (39-D state in, 6 joint corrections out) that is active only for 3 s around each grasp attempt. In the paired
 evaluation this raises task success from 52.5% to 71.25% and pair success from 25% to 47.5%.
 
@@ -39,6 +44,7 @@ evaluation this raises task success from 52.5% to 71.25% and pair success from 2
 - [GR00T-N1.5 Dataset Conversion](#gr00t-n15-dataset-conversion)
 - [GR00T-N1.5 Inference and Evaluation](#gr00t-n15-inference-and-evaluation)
 - [Residual RL on the Grasp Phase](#residual-rl-on-the-grasp-phase)
+- [RLDX-1.1 LoRA Fine-Tune](#rldx-11-lora-fine-tune)
 - [Future Work](#future-work)
 - [Notes](#notes)
 
@@ -75,6 +81,17 @@ test, so all columns share the same control flow. Plain GR00T without the window
 - Each condition is one 80-episode run on one layout seed, so differences of a few points are within run-to-run
   variation.
 
+Same 80 episodes with a different VLA instead of a residual:
+
+| Same 40 layouts x {red, green} prompt | GR00T-N1.5 (plain) | GR00T-N1.5 + PPO residual | RLDX-1.1 LoRA (8k steps) |
+|---|---|---|---|
+| Task success | 52.5% | 71.25% | **88.75%** |
+| Pair success (both colors) | 22.5% | 47.5% | **77.5%** |
+| Grasp failures | 29 | 9 | **6** |
+
+The RLDX-1.1 fine-tune uses the same 300 demonstrations as GR00T-N1.5 and no RL; details and the checkpoint sweep are
+in [RLDX-1.1 LoRA Fine-Tune](#rldx-11-lora-fine-tune).
+
 ## Requirements and Model Availability
 
 Tested with:
@@ -87,6 +104,7 @@ Tested with:
 | PyTorch | 2.7.0 (CUDA 12.8) |
 | GPU | 1x RTX 3090 (24 GB): GR00T server + 3 Isaac Lab clients, or 2048-env PPO training |
 | GR00T | [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T) N1.5 in its own Python env, served over ZMQ |
+| RLDX | [RLDX-1](https://github.com/RLWRLD/RLDX-1/tree/v1.1.0) v1.1.0 in its own uv env, served over ZMQ |
 | Data generation | ROS2 Humble + MoveIt ([SO-ARM101_MoveIt_IsaacSim](https://github.com/MuammerBay/SO-ARM101_MoveIt_IsaacSim)) |
 
 | Artifact | In this repository |
@@ -95,6 +113,8 @@ Tested with:
 | Pre-grasp snapshots used for RL (`residual_rl/snapshots/`) | yes |
 | Generated datasets | no |
 | Fine-tuned GR00T-N1.5 checkpoint (7.1 GB) | **no, not yet published** |
+| Fine-tuned RLDX-1.1 LoRA checkpoint (13 GB) | on Hugging Face: [HAEILx/RLDX-1.1-FT-SO101-TwoCube-LoRA](https://huggingface.co/HAEILx/RLDX-1.1-FT-SO101-TwoCube-LoRA) |
+| Two-cube training dataset (10 Hz, GR00T layout) | on Hugging Face: [HAEILx/isaaclab_two_cube_counterfactual_gr00t](https://huggingface.co/datasets/HAEILx/isaaclab_two_cube_counterfactual_gr00t) |
 
 The residual policy only works on top of the GR00T checkpoint it was trained with; its snapshots and base actions
 come from that policy (training details in [Notes](#notes)). Reproducing the residual results therefore needs that
@@ -144,6 +164,13 @@ Data generation and VLA inference:
   paired SmolVLA inference.
 - `scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_gr00t_n15_inference.py`: paired GR00T-N1.5
   inference over ZMQ, with layout modes, grasp diagnostics, snapshot recording, residual deployment, and video.
+
+RLDX-1.1:
+
+- `scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_rldx_inference.py`: copy of the GR00T
+  paired inference script with only the policy I/O swapped (same layouts, metrics, and log format).
+- `scripts/rldx/so101_two_cube_config.py`: RLDX modality config for the dataset (`GENERAL_EMBODIMENT` slot).
+- `scripts/rldx/train_lora.sh`, `scripts/rldx/eval_ckpts.sh`: LoRA training and the checkpoint evaluation loop.
 
 Evaluation tools (`scripts/tools/`):
 
@@ -573,6 +600,74 @@ Limitations: simulation only; one 80-episode run per condition on one layout see
 window and cannot fix color grounding; the GR00T checkpoint is not published yet (see
 [Requirements and Model Availability](#requirements-and-model-availability)).
 
+## RLDX-1.1 LoRA Fine-Tune
+
+[RLDX-1.1-PT](https://huggingface.co/RLWRLD/RLDX-1.1-PT) is a 6.6B VLA (Qwen3-VL backbone + a multi-stream
+flow-matching action transformer, MSAT) that takes 4 video frames per camera. Its pre-trained heads only cover
+OXE robots, so a new embodiment needs fine-tuning; full fine-tuning does not fit a 24 GB GPU. Here the LLM stays
+frozen and only LoRA adapters on the action model train (rank 16, 86M trainable parameters, batch 8,
+~18.5 GiB peak, ~0.8 s/step on an RTX 3090).
+
+Data and I/O are the GR00T ones: the same converted 10 Hz dataset (300 episodes, 45,937 frames), top (`front`) and
+wrist cameras, 5 arm joints + gripper in CoRL motor units, 16-step absolute action chunks. Video uses 4 frames at
+10 Hz step offsets [-6, -4, -2, 0].
+
+### Results
+
+Paired evaluation on the same 40 layouts x {red, green} prompts as the GR00T baseline (layout seed 7, 80 episodes,
+30 s limit):
+
+| Policy | Task success | Pair success | Red / green | Grasp failures | Prompt changed the chosen cube |
+|---|---|---|---|---|---|
+| GR00T-N1.5 (5k steps) | 52.5% | 22.5% | - | 29 | 94% (34/36) |
+| RLDX-1.1 LoRA, 4k steps (0.7 epochs) | 47.5% | 20.0% | 55 / 40% | 37 | 95% (36/38) |
+| **RLDX-1.1 LoRA, 8k steps (1.4 epochs)** | **88.75%** | **77.5%** | 85 / 92.5% | **6** | **100% (38/38)** |
+| RLDX-1.1 LoRA, 12k steps (2.1 epochs) | 78.75% | 65.0% | 70 / 87.5% | 16 | 100% (39/39) |
+
+- 8k vs. GR00T on the same episodes: 34 solved only by RLDX, 5 only by GR00T (exact McNemar p < 0.0001).
+- 8k vs. 12k: 14 vs. 6 discordant episodes (p = 0.12). Training loss kept falling after 8k, but the extra steps did
+  not help closed-loop success; the difference is not significant at n = 80.
+- RLDX's remaining failures are the same kind as GR00T's (grasp precision: the jaw closes slightly above the cube),
+  just much rarer. No color-grounding errors at 8k or 12k.
+- The released checkpoint is step 8000.
+
+### Reproduce
+
+```bash
+# Train (RLDX-1 checkout with its uv env; RLDX-1.1-PT weights; dataset from Hugging Face).
+RLDX_REPO=/path/to/RLDX-1 RLDX_BASE=/path/to/RLDX-1.1-PT \
+  DATASET=/path/to/isaaclab_two_cube_counterfactual_gr00t OUT=/path/to/rldx_runs \
+  ./scripts/rldx/train_lora.sh 12000 4000
+
+# Or download the released checkpoint.
+huggingface-cli download HAEILx/RLDX-1.1-FT-SO101-TwoCube-LoRA --local-dir RLDX-1.1-FT-SO101-TwoCube-LoRA
+
+# Paired evaluation (starts and stops one RLDX server per checkpoint).
+RLDX_REPO=/path/to/RLDX-1 ISAACSIM_PREFIX=$ISAACSIM_PREFIX \
+  ./scripts/rldx/eval_ckpts.sh /path/to/RLDX-1.1-FT-SO101-TwoCube-LoRA
+```
+
+To run the client against a server you started yourself:
+
+```bash
+cd "$RLDX_REPO"
+uv run python rldx/eval/run_rldx_server.py --model-path /path/to/RLDX-1.1-FT-SO101-TwoCube-LoRA \
+  --embodiment-tag GENERAL_EMBODIMENT --port 5557 --runtime-profile eager
+
+cd "$ISAACLAB_ROOT"
+./isaaclab.sh -p scripts/environments/state_machine/pick_and_place_so101_two_cube_choice_rldx_inference.py \
+  --headless --enable_cameras --num_episodes 80 --task-sampling alternate --max_episode_steps 3600 \
+  --layout-mode training --layout-seed 7 --policy-port 5557
+```
+
+Notes:
+
+- The server needs ~14.7 GB of GPU memory (~125 ms per query on an RTX 3090), so one Isaac Lab client fits next to it.
+- RLDX's video decoding uses torchcodec, which needs FFmpeg shared libraries on `LD_LIBRARY_PATH` for training.
+- Gradient accumulation > 1 runs out of memory on 24 GB (ZeRO-2); keep batch 8 with accumulation 1.
+- The checkpoint is licensed under the RLWRLD Model License v2.0 (non-commercial, share-alike), inherited from
+  RLDX-1.1-PT. The code in this repository keeps its own license.
+
 ## Future Work
 
 - **Distill the residual back into the VLA.** Collect successful GR00T + residual rollouts and fine-tune GR00T on
@@ -585,7 +680,8 @@ window and cannot fix color grounding; the GR00T checkpoint is not published yet
 
 ## Notes
 
-- Datasets and the GR00T / SmolVLA checkpoints are not included in this repository.
+- Datasets and the GR00T / SmolVLA checkpoints are not included in this repository. The RLDX-1.1 checkpoint and the
+  two-cube GR00T-layout dataset are on Hugging Face (see [Requirements and Model Availability](#requirements-and-model-availability)).
 - The bin USD is loaded from Isaac Lab Nucleus assets: `Mimic/nut_pour_task/nut_pour_assets/sorting_bin_blue.usd`.
 - The green cube is internally still named `blue_cube` in the environment cfg for compatibility with earlier scripts.
 - The scripts use top and wrist/gripper cameras and hide debug markers during dataset recording.
